@@ -355,6 +355,7 @@ const accountingController = {
 
             else if (entry_type === 'expense') {
                 // Expense (Cash Purchase)
+                const partySupplier = supplier_name || req.body.vendor_name || req.body.party_name || req.body.payee_name || req.body.vendor || category || 'Office Expenses';
                 const result = await db.prepare(`
                     INSERT INTO accounting (user_id, entry_type, date, amount, category, mode, notes, status, created_at, updated_at)
                     VALUES (?, 'expense', ?, ?, ?, ?, ?, 'posted', ?, ?)
@@ -365,8 +366,8 @@ const accountingController = {
                 const purResult = await db.prepare(`
                     INSERT INTO business_purchases (
                         user_id, purchase_number, purchase_date, due_date, supplier_name, payment_status, payment_mode, paid_amount, grand_total, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'Generic Cash Supplier', 'paid', ?, ?, ?, ?, ?)
-                `).run(req.user.id, purchaseNum, dateStr, dateStr, mode || 'Cash in Hand', parsedAmount, parsedAmount, now, now);
+                    ) VALUES (?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)
+                `).run(req.user.id, purchaseNum, dateStr, dateStr, partySupplier, mode || 'Cash in Hand', parsedAmount, parsedAmount, now, now);
 
                 await gstHelper.syncPurchaseToGstr2b(purResult.lastInsertRowid, req.user.id);
 

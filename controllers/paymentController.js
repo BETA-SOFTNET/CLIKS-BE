@@ -516,7 +516,7 @@ const paymentController = {
                     reference_number: invNum,
                     receipt_number: `RCT-${inv.id}`,
                     status: inv.status || (isMatched ? 'Paid' : 'Pending'),
-                    reconciliation_status: isMatched ? 'matched' : (isPartial ? 'partially matched' : 'unreconciled'),
+                    reconciliation_status: (inv.reconciliation_status && inv.reconciliation_status !== 'unreconciled') ? inv.reconciliation_status : 'unreconciled',
                     created_at: inv.created_at || new Date().toISOString(),
                     is_invoice_bill: true
                 };
@@ -537,13 +537,16 @@ const paymentController = {
                 const isMatched = paid >= tot && tot > 0;
                 const isPartial = paid > 0 && paid < tot;
                 const purNum = p.purchase_number || `PO-${p.id}`;
+                const resolvedSupplier = (p.supplier_name && p.supplier_name !== 'Generic Cash Supplier')
+                    ? p.supplier_name
+                    : (p.party_name || p.vendor_name || p.payee_name || p.category || 'Direct Supplier');
 
                 return {
                     id: `pur-${p.id}`,
                     payment_id: `pur-${p.id}`,
                     type: 'pay',
-                    party_name: p.supplier_name || 'General Supplier',
-                    supplier_name: p.supplier_name || 'General Supplier',
+                    party_name: resolvedSupplier,
+                    supplier_name: resolvedSupplier,
                     invoice_id: purNum,
                     purchase_id: purNum,
                     amount: paid,
@@ -556,7 +559,7 @@ const paymentController = {
                     reference_number: purNum,
                     cheque_number: purNum,
                     status: p.status || (isMatched ? 'Paid' : 'Pending'),
-                    reconciliation_status: isMatched ? 'matched' : (isPartial ? 'partially matched' : 'unreconciled'),
+                    reconciliation_status: (p.reconciliation_status && p.reconciliation_status !== 'unreconciled') ? p.reconciliation_status : 'unreconciled',
                     created_at: p.purchase_date || p.created_at || new Date().toISOString(),
                     is_purchase_bill: true
                 };

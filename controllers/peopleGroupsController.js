@@ -423,25 +423,44 @@ const getGroupDetails = async (req, res) => {
     b.net_balance = (b.total_paid + b.total_contributed) - b.total_owed;
   });
 
-  // Fetch private notes written by this user for members in this group (strictly only for req.user.id)
-  let privateNotes = [];
+  // Fetch private notes:
+  // 1. Outgoing notes written BY this user to others (user is the giver)
+  // 2. Incoming notes written TO this user by others (user is the receiver on the other end)
+  let outgoingNotes = [];
+  let incomingNotes = [];
   try {
-    privateNotes = await db.prepare(`
+    outgoingNotes = await db.prepare(`
       SELECT pn.*, m.name as member_name, m.email as member_email
       FROM people_group_private_notes pn
       JOIN people_group_members m ON pn.member_id = m.id
       WHERE pn.group_id = ? AND pn.user_id = ?
     `).all(groupId, req.user.id);
+
+    if (myMembership?.id) {
+      incomingNotes = await db.prepare(`
+        SELECT pn.*, 
+               u.username as author_username, 
+               u.email as author_email, 
+               u.business_name as author_business_name,
+               author_m.id as author_member_id,
+               author_m.name as author_member_name
+        FROM people_group_private_notes pn
+        JOIN users u ON pn.user_id = u.id
+        LEFT JOIN people_group_members author_m ON author_m.group_id = pn.group_id AND (author_m.user_id = u.id OR LOWER(author_m.email) = LOWER(u.email))
+        WHERE pn.group_id = ? AND pn.member_id = ?
+      `).all(groupId, myMembership.id);
+    }
   } catch (err) {
-    privateNotes = [];
+    outgoingNotes = [];
+    incomingNotes = [];
   }
 
-  const privateNotesMap = {};
+  const outgoingNotesMap = {};
   let totalPrivateCommitments = 0;
-  (privateNotes || []).forEach(pn => {
+  (outgoingNotes || []).forEach(pn => {
     const amt = Number(pn.amount) || 0;
     totalPrivateCommitments += amt;
-    privateNotesMap[pn.member_id] = {
+    outgoingNotesMap[pn.member_id] = {
       id: pn.id,
       amount: amt,
       notes: pn.notes || '',
@@ -449,12 +468,30 @@ const getGroupDetails = async (req, res) => {
     };
   });
 
+  const incomingNotesMap = {};
+  let totalPrivateReceivables = 0;
+  (incomingNotes || []).forEach(pn => {
+    const amt = Number(pn.amount) || 0;
+    totalPrivateReceivables += amt;
+    const authorKey = pn.author_member_id || pn.user_id;
+    incomingNotesMap[authorKey] = {
+      id: pn.id,
+      amount: amt,
+      notes: pn.notes || '',
+      from_name: pn.author_member_name || pn.author_username || 'Member',
+      from_email: pn.author_email,
+      updated_at: pn.updated_at
+    };
+  });
+
   members.forEach(m => {
-    m.private_note = privateNotesMap[m.id] || null;
+    m.private_note = outgoingNotesMap[m.id] || null;
+    m.incoming_private_note = incomingNotesMap[m.id] || null;
   });
 
   Object.values(balanceMap).forEach(b => {
-    b.private_note = privateNotesMap[b.member_id] || null;
+    b.private_note = outgoingNotesMap[b.member_id] || null;
+    b.incoming_private_note = incomingNotesMap[b.member_id] || null;
   });
 
   const txSummary = await db.prepare(`
@@ -473,13 +510,15 @@ const getGroupDetails = async (req, res) => {
     transactions,
     splits,
     balances: Object.values(balanceMap),
-    my_private_notes: privateNotes || [],
+    my_private_notes: outgoingNotes || [],
+    incoming_private_notes: incomingNotes || [],
     summary: {
       total_contributed: Number(txSummary?.total_contributed || 0),
       total_expenses: Number(txSummary?.total_expenses || 0),
       total_loans: Number(txSummary?.total_loans || 0),
       target_amount: Number(group.target_amount || 0),
-      total_private_commitments: totalPrivateCommitments
+      total_private_commitments: totalPrivateCommitments,
+      total_private_receivables: totalPrivateReceivables
     }
   }, 'Group details fetched');
 };
@@ -832,6 +871,13 @@ const setMemberPrivateNote = async (req, res) => {
 
   if (group.created_by !== req.user.id && !myMembership) {
     return sendError(res, 'Access denied', 403, 'FORBIDDEN');
+  }
+
+  // Prevent writing private note to yourself
+  const targetMember = await db.prepare('SELECT * FROM people_group_members WHERE id = ? AND group_id = ?').get(memberId, groupId);
+  if (!targetMember) return sendError(res, 'Member not found', 404, 'NOT_FOUND');
+  if (targetMember.user_id === req.user.id || (userEmail && targetMember.email.toLowerCase() === userEmail) || (myMembership && String(targetMember.id) === String(myMembership.id))) {
+    return sendError(res, 'You cannot give a private note to yourself', 400, 'BAD_REQUEST');
   }
 
   const existing = await db.prepare(`

@@ -67,13 +67,37 @@ const paymentController = {
         try {
             const now = new Date().toISOString();
 
-            let resolvedInvId = null;
+            // Flexible invoice lookup
+            let invoice = null;
             if (invId) {
+                const rawInv = String(invId).trim();
+                const altInv = rawInv.startsWith('REC-') ? `INV-${rawInv.replace(/^REC-?/i, '')}` : (rawInv.startsWith('INV-') ? `REC-${rawInv.replace(/^INV-?/i, '')}` : `INV-${rawInv}`);
+                const numOnly = rawInv.replace(/^\D+/g, '');
+
                 try {
-                    const invoice = await db.prepare('SELECT id FROM business_invoices WHERE user_id = ? AND (invoice_number = ? OR id = ?)').get(req.user.id, invId, invId);
-                    resolvedInvId = invoice ? invoice.id : (!isNaN(parseInt(invId)) ? parseInt(invId) : null);
+                    invoice = await db.prepare(`
+                        SELECT * FROM business_invoices 
+                        WHERE user_id = ? AND (
+                            invoice_number = ? 
+                            OR invoice_number = ? 
+                            OR invoice_number LIKE ?
+                            OR id = ?
+                            OR id = ?
+                        )
+                    `).get(req.user.id, rawInv, altInv, `%${numOnly || rawInv}%`, !isNaN(parseInt(rawInv)) ? parseInt(rawInv) : -1, !isNaN(parseInt(numOnly)) ? parseInt(numOnly) : -1);
                 } catch(e) {}
             }
+            if (!invoice && custName) {
+                try {
+                    invoice = await db.prepare(`
+                        SELECT * FROM business_invoices 
+                        WHERE user_id = ? AND LOWER(client_name) = LOWER(?) AND (due_amount > 0 OR status != 'Paid')
+                        ORDER BY id DESC LIMIT 1
+                    `).get(req.user.id, custName.trim());
+                } catch(e) {}
+            }
+
+            const resolvedInvIdentifier = invoice ? (invoice.invoice_number || invoice.id) : (invId || null);
 
             let result;
             try {
@@ -81,16 +105,16 @@ const paymentController = {
                     `INSERT INTO business_payments (
                         user_id, type, amount, paid_amount, total_original, total_original_amount, 
                         party_name, invoice_id, payment_mode, reference_number, notes, status, reconciliation_status, created_at
-                     ) VALUES (?, 'receive', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'matched', ?)`
+                     ) VALUES (?, 'receive', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'unreconciled', ?)`
                 ).run(
                     req.user.id, finalPaidAmount, finalPaidAmount, finalTotalOriginal, finalTotalOriginal,
-                    custName, resolvedInvId, payment_mode || 'Cash', reference_number || null, packedNotes, now
+                    custName, resolvedInvIdentifier, payment_mode || 'Cash', reference_number || null, packedNotes, now
                 );
             } catch (colErr) {
                 result = await db.prepare(
                     `INSERT INTO business_payments (user_id, type, amount, party_name, invoice_id, payment_mode, reference_number, notes, status, reconciliation_status, created_at)
-                     VALUES (?, 'receive', ?, ?, ?, ?, ?, ?, 'completed', 'matched', ?)`
-                ).run(req.user.id, finalPaidAmount, custName, resolvedInvId, payment_mode || 'Cash', reference_number || null, packedNotes, now);
+                     VALUES (?, 'receive', ?, ?, ?, ?, ?, ?, 'completed', 'unreconciled', ?)`
+                ).run(req.user.id, finalPaidAmount, custName, resolvedInvIdentifier, payment_mode || 'Cash', reference_number || null, packedNotes, now);
             }
 
             // Record income entry in accounting table
@@ -98,35 +122,32 @@ const paymentController = {
                 await db.prepare(`
                     INSERT INTO accounting (user_id, entry_type, date, amount, category, mode, notes, status, created_at, updated_at)
                     VALUES (?, 'income', ?, ?, 'Customer Payment', ?, ?, 'Completed', ?, ?)
-                `).run(req.user.id, now.split('T')[0], finalPaidAmount, payment_mode || 'Cash', `Receipt from ${custName} (Invoice: ${invId || 'Direct'})`, now, now);
+                `).run(req.user.id, now.split('T')[0], finalPaidAmount, payment_mode || 'Cash', `Receipt from ${custName} (Invoice: ${resolvedInvIdentifier || 'Direct'})`, now, now);
             } catch (e) {}
 
-            // Update business_invoices if invId is present
-            if (invId) {
+            // Update business_invoices accurately
+            if (invoice) {
                 try {
-                    const invoice = await db.prepare('SELECT * FROM business_invoices WHERE user_id = ? AND (invoice_number = ? OR id = ?)').get(req.user.id, invId, invId);
-                    if (invoice) {
-                        const parsedAmount = finalPaidAmount;
-                        await db.prepare(`
-                            UPDATE business_invoices 
-                            SET paid_amount = COALESCE(paid_amount, 0) + ?, 
-                                due_amount = CASE 
-                                    WHEN due_amount IS NULL THEN MAX(total_amount - ?, 0) 
-                                    ELSE MAX(due_amount - ?, 0) 
-                                END,
-                                status = CASE 
-                                    WHEN (CASE WHEN due_amount IS NULL THEN MAX(total_amount - ?, 0) ELSE MAX(due_amount - ?, 0) END) <= 0 THEN 'Paid' 
-                                    ELSE 'Partially Paid' 
-                                END 
-                            WHERE id = ?
-                        `).run(parsedAmount, parsedAmount, parsedAmount, parsedAmount, parsedAmount, invoice.id);
+                    const parsedAmount = finalPaidAmount;
+                    const currentPaid = parseFloat(invoice.paid_amount) || 0;
+                    const currentTotal = parseFloat(invoice.total_amount) || parseFloat(invoice.amount) || finalTotalOriginal;
+                    const newPaid = currentPaid + parsedAmount;
+                    const newDue = Math.max(0, currentTotal - newPaid);
+                    const newStatus = newDue <= 0 ? 'Paid' : 'Partially Paid';
 
-                        // Also log in business_invoice_payments
-                        try {
-                            await db.prepare('INSERT INTO business_invoice_payments (invoice_id, amount, payment_method, payment_date, reference_number, notes) VALUES (?, ?, ?, ?, ?, ?)')
-                                .run(invoice.id, parsedAmount, payment_mode || 'Cash', now, reference_number || null, typeof notes === 'string' ? notes : null);
-                        } catch (e) {}
-                    }
+                    await db.prepare(`
+                        UPDATE business_invoices 
+                        SET paid_amount = ?, due_amount = ?, status = ?, updated_at = ?
+                        WHERE id = ?
+                    `).run(newPaid, newDue, newStatus, now, invoice.id);
+
+                    // Also log in business_invoice_payments
+                    try {
+                        await db.prepare(`
+                            INSERT INTO business_invoice_payments (invoice_id, amount, payment_method, payment_date, reference_number, notes) 
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        `).run(invoice.id, parsedAmount, payment_mode || 'Cash', now, reference_number || null, typeof notes === 'string' ? notes : null);
+                    } catch (e) {}
                 } catch (e) {
                     console.error('[Payment Controller] Error updating invoice:', e);
                 }
@@ -480,8 +501,8 @@ const paymentController = {
                       AND (
                           due_amount > 0 
                           OR (total_amount > COALESCE(paid_amount, 0) AND (status IS NULL OR LOWER(status) NOT IN ('paid', 'settled', 'completed')))
-                          OR LOWER(payment_mode) = 'credit'
                       )
+                      AND (status IS NULL OR LOWER(status) NOT IN ('paid', 'settled', 'completed'))
                     ORDER BY COALESCE(due_date, created_at) DESC
                 `).all(req.user.id);
             } catch (err) {
@@ -489,7 +510,26 @@ const paymentController = {
             }
 
             const paymentReceivables = ledger.filter(l => l.type === 'receive');
-            const linkedPaymentInvKeys = new Set(paymentReceivables.map(p => String(p.invoice_id || '').trim().toLowerCase()).filter(Boolean));
+            const linkedPaymentInvKeys = new Set();
+            paymentReceivables.forEach(p => {
+                if (p.invoice_id) {
+                    const raw = String(p.invoice_id).trim().toLowerCase();
+                    linkedPaymentInvKeys.add(raw);
+                    linkedPaymentInvKeys.add(raw.replace(/^rec-?/i, 'inv-'));
+                    linkedPaymentInvKeys.add(raw.replace(/^inv-?/i, 'rec-'));
+                }
+                if (p.notes) {
+                    try {
+                        const parsed = typeof p.notes === 'string' ? JSON.parse(p.notes) : p.notes;
+                        if (parsed.invoiceLinkedId) {
+                            const raw = String(parsed.invoiceLinkedId).trim().toLowerCase();
+                            linkedPaymentInvKeys.add(raw);
+                            linkedPaymentInvKeys.add(raw.replace(/^rec-?/i, 'inv-'));
+                            linkedPaymentInvKeys.add(raw.replace(/^inv-?/i, 'rec-'));
+                        }
+                    } catch(e) {}
+                }
+            });
 
             const invoiceReceivables = (customerInvoices || []).map(inv => {
                 const tot = parseFloat(inv.total_amount || inv.amount || 0);

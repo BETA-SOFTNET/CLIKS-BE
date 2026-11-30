@@ -31,15 +31,15 @@ const getWallets = async (req, res) => {
 };
 
 const createWallet = async (req, res) => {
-  const { name, target_amount, description, person_id } = req.body;
+  const { name, target_amount, description, person_id, target_date, duration_months } = req.body;
   if (!name || target_amount === undefined) return sendError(res, 'Name and target_amount are required', 400, 'BAD_REQUEST');
 
   const now = new Date().toISOString();
   const stmt = db.prepare(`
-    INSERT INTO goal_wallets (user_id, name, target_amount, description, current_amount, status, person_id, created_at, updated_at) 
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO goal_wallets (user_id, name, target_amount, description, current_amount, status, person_id, target_date, duration_months, created_at, updated_at) 
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const info = await stmt.run(req.user.id, name, target_amount, description || null, 0, 'active', person_id || null, now, now);
+  const info = await stmt.run(req.user.id, name, target_amount, description || null, 0, 'active', person_id || null, target_date || null, duration_months || null, now, now);
   
   const newItem = await db.prepare('SELECT * FROM goal_wallets WHERE id = ?').get(info.lastInsertRowid);
   return sendSuccess(res, newItem, 'Wallet created', 201);
@@ -64,14 +64,27 @@ const addMoney = async (req, res) => {
   if (!wallet) return sendError(res, 'Wallet not found', 404, 'NOT_FOUND');
   if (wallet.status === 'completed') return sendError(res, 'Cannot add money to a completed wallet', 400, 'BAD_REQUEST');
 
+  const current = Number(wallet.current_amount || 0);
+  const target = Number(wallet.target_amount || 0);
+  const remaining = Math.max(0, target - current);
+
+  if (target > 0 && remaining <= 0) {
+    return sendError(res, 'Target already reached. Excess funds cannot be added.', 400, 'BAD_REQUEST');
+  }
+
+  const depositAmount = Number(amount);
+  if (target > 0 && depositAmount > remaining) {
+    return sendError(res, `Cannot add more than remaining target amount (₹${remaining}).`, 400, 'BAD_REQUEST');
+  }
+
   const now = new Date().toISOString();
   
   // 1. Record transaction
   await db.prepare('INSERT INTO wallet_transactions (wallet_id, user_id, amount, type, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(req.params.id, req.user.id, amount, 'credit', now);
+    .run(req.params.id, req.user.id, depositAmount, 'credit', now);
 
   // 2. Update wallet
-  const newAmount = Number(wallet.current_amount || 0) + Number(amount);
+  const newAmount = current + depositAmount;
   await db.prepare('UPDATE goal_wallets SET current_amount = ?, updated_at = ? WHERE id = ?')
     .run(newAmount, now, req.params.id);
 
@@ -112,7 +125,7 @@ const deleteWallet = async (req, res) => {
 };
 
 const updateWallet = async (req, res) => {
-  const { name, target_amount, description, person_id } = req.body;
+  const { name, target_amount, description, person_id, target_date, duration_months } = req.body;
   if (!name || target_amount === undefined) return sendError(res, 'Name and target_amount are required', 400, 'BAD_REQUEST');
 
   const wallet = await db.prepare('SELECT * FROM goal_wallets WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
@@ -121,9 +134,9 @@ const updateWallet = async (req, res) => {
   const now = new Date().toISOString();
   await db.prepare(`
     UPDATE goal_wallets 
-    SET name = ?, target_amount = ?, description = ?, person_id = ?, updated_at = ?
+    SET name = ?, target_amount = ?, description = ?, person_id = ?, target_date = ?, duration_months = ?, updated_at = ?
     WHERE id = ? AND user_id = ?
-  `).run(name, parseFloat(target_amount), description || null, person_id || null, now, req.params.id, req.user.id);
+  `).run(name, parseFloat(target_amount), description || null, person_id || null, target_date || null, duration_months || null, now, req.params.id, req.user.id);
 
   const updated = await db.prepare('SELECT * FROM goal_wallets WHERE id = ?').get(req.params.id);
   return sendSuccess(res, updated, 'Wallet updated successfully');

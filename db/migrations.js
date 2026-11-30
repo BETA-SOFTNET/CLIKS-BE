@@ -855,6 +855,8 @@ CREATE TABLE IF NOT EXISTS goal_wallets (
   current_amount REAL DEFAULT 0,
   status TEXT DEFAULT 'active', -- active | completed
   person_id INTEGER, -- Optional link to a person
+  target_date TEXT,
+  duration_months INTEGER,
   created_at TEXT,
   updated_at TEXT,
   FOREIGN KEY(user_id) REFERENCES users(id),
@@ -2215,6 +2217,8 @@ CREATE TABLE IF NOT EXISTS money_trackers (
       'ALTER TABLE people ADD COLUMN contact_info TEXT',
       'ALTER TABLE split_expenses ADD COLUMN paid_by TEXT',
       'ALTER TABLE goal_wallets ADD COLUMN person_id INTEGER',
+      'ALTER TABLE goal_wallets ADD COLUMN target_date TEXT',
+      'ALTER TABLE goal_wallets ADD COLUMN duration_months INTEGER',
       'ALTER TABLE planned_payments ADD COLUMN type TEXT',
       'ALTER TABLE planned_payments ADD COLUMN person_id INTEGER',
       'ALTER TABLE people_records ADD COLUMN IF NOT EXISTS attachment_url TEXT',

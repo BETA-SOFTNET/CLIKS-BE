@@ -1,12 +1,68 @@
 const db = require('../db/connection');
+const axios = require('axios');
 const { sendSuccess, sendError } = require('../utils/response');
 const { paginate } = require('../utils/pagination');
 
 // Global People Transactions
 const getAllTransactions = async (req, res) => {
   const { page, limit, sort = 'date', order = 'desc', search, type } = req.query;
+
+  // Auto-backfill reciprocal transactions for past unlinked transactions
+  try {
+    const unlinked = await db.prepare(`
+      SELECT pt.*, p.name as contact_name, p.email as contact_email, p.phone as contact_phone
+      FROM people_transactions pt
+      JOIN people p ON pt.person_id = p.id
+      WHERE pt.linked_tx_id IS NULL AND p.email IS NOT NULL AND p.email != ''
+      LIMIT 20
+    `).all();
+
+    for (const row of (unlinked || [])) {
+      const targetUser = await db.prepare('SELECT id, email, username, business_name FROM users WHERE LOWER(email) = LOWER(?)').get(row.contact_email.trim());
+      if (targetUser && targetUser.id !== row.user_id) {
+        const senderUser = await db.prepare('SELECT id, email, username, business_name, phone FROM users WHERE id = ?').get(row.user_id);
+        if (senderUser) {
+          let recipientContact = await db.prepare(`
+            SELECT id FROM people WHERE user_id = ? AND LOWER(COALESCE(email, '')) = LOWER(?)
+          `).get(targetUser.id, senderUser.email || '');
+
+          const now = new Date().toISOString();
+          if (!recipientContact) {
+            const peerName = senderUser.business_name || senderUser.username || 'Connected Peer';
+            const insRes = await db.prepare(`
+              INSERT INTO people (user_id, name, email, phone, role_type, relationship, status, created_at, updated_at)
+              VALUES (?, ?, ?, ?, 'friend', 'friend', 'accepted', ?, ?)
+            `).run(targetUser.id, peerName, senderUser.email || null, senderUser.phone || null, now, now);
+            recipientContact = { id: insRes.lastInsertRowid };
+          }
+
+          const reciprocalType = row.type === 'lent' ? 'borrowed' : (row.type === 'borrowed' ? 'lent' : row.type);
+          const recipRes = await db.prepare(`
+            INSERT INTO people_transactions (person_id, user_id, type, amount, date, description, category, bill_url, bill_name, linked_tx_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            recipientContact.id,
+            targetUser.id,
+            reciprocalType,
+            row.amount,
+            row.date,
+            row.description,
+            row.category,
+            row.bill_url || null,
+            row.bill_name || null,
+            row.id,
+            row.created_at || now,
+            row.updated_at || now
+          );
+
+          await db.prepare('UPDATE people_transactions SET linked_tx_id = ? WHERE id = ?').run(recipRes.lastInsertRowid, row.id);
+        }
+      }
+    }
+  } catch (_) {}
+
   let query = `
-    SELECT pt.*, p.name as person_name 
+    SELECT pt.*, p.name as person_name, p.email as person_email, p.phone as person_phone 
     FROM people_transactions pt 
     JOIN people p ON pt.person_id = p.id 
     WHERE pt.user_id = ?
@@ -118,7 +174,91 @@ const getAllReminders = async (req, res) => {
   });
 };
 
-// Create Repayment Alert (PostgreSQL persistence)
+// Helper to dispatch email and in-app notification for a repayment alert
+async function sendRepaymentNotification(alertData, senderUser, token) {
+  const { target_email, target_contact, memo_label, claim_cap, maturity_date, target_user_id } = alertData;
+  const senderName = senderUser?.business_name || senderUser?.username || 'A Cliks Partner';
+  const capFormatted = Number(claim_cap || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 });
+  const dueDateStr = new Date(maturity_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+
+  // 1. Dispatch Email via BNX Mail API if email exists
+  if (target_email) {
+    try {
+      let authHeader = token;
+      if (authHeader && !authHeader.startsWith('Bearer ')) {
+        authHeader = `Bearer ${authHeader}`;
+      }
+
+      const subject = `Repayment Alert: ${memo_label} (₹${capFormatted}) from ${senderName}`;
+      const htmlBody = `
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #E2E8F0; border-radius: 16px; background-color: #FFFFFF;">
+          <div style="border-bottom: 2px solid #064E3B; padding-bottom: 16px; margin-bottom: 20px;">
+            <h2 style="color: #064E3B; margin: 0; font-size: 22px;">Cliks Business — Repayment Alert</h2>
+            <p style="color: #64748B; margin: 4px 0 0 0; font-size: 14px;">Notification of scheduled peer financial maturity</p>
+          </div>
+          <div style="margin-bottom: 24px;">
+            <p style="font-size: 16px; color: #1E293B; margin: 0 0 12px 0;">Hi <strong>${target_contact || 'there'}</strong>,</p>
+            <p style="font-size: 15px; color: #334155; line-height: 1.5; margin: 0 0 16px 0;">
+              <strong>${senderName}</strong> has scheduled a financial repayment alert for your review:
+            </p>
+            <div style="background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; padding: 16px; margin-bottom: 16px;">
+              <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                <tr>
+                  <td style="padding: 6px 0; color: #64748B;">Memo / Narrative:</td>
+                  <td style="padding: 6px 0; font-weight: 700; color: #0F172A; text-align: right;">${memo_label}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #64748B;">Claim Cap Amount:</td>
+                  <td style="padding: 6px 0; font-weight: 800; color: #064E3B; text-align: right; font-size: 16px;">₹${capFormatted}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #64748B;">Maturity / Due Date:</td>
+                  <td style="padding: 6px 0; font-weight: 700; color: #E11D48; text-align: right;">${dueDateStr}</td>
+                </tr>
+              </table>
+            </div>
+            <p style="font-size: 13px; color: #64748B; margin: 0;">
+              Log in to your Cliks Business portal under <em>Payments &gt; People Network &gt; Repayment Alerts</em> to review or mark this item settled.
+            </p>
+          </div>
+          <div style="border-top: 1px solid #E2E8F0; padding-top: 12px; font-size: 12px; color: #94A3B8; text-align: center;">
+            Sent securely via Cliks Business Finance &amp; BNX Mail Gateway.
+          </div>
+        </div>
+      `;
+
+      await axios.post('https://api.bnxmail.com/api/mail/send', {
+        to: target_email,
+        subject,
+        body: htmlBody,
+        isHtml: true,
+        fromName: 'Cliks Business Finance'
+      }, {
+        headers: authHeader ? { 'Authorization': authHeader, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' },
+        timeout: 6000
+      }).catch(err => {
+        console.warn('[Repayment Alert Mail Warning]:', err.message);
+      });
+    } catch (mailErr) {
+      console.warn('[Repayment Mail Exception]:', mailErr.message);
+    }
+  }
+
+  // 2. Dispatch In-App Notification if target_user_id is resolved
+  if (target_user_id) {
+    try {
+      const now = new Date().toISOString();
+      const notifTitle = `Repayment Alert: ${memo_label}`;
+      const notifMsg = `${senderName} scheduled an alert for ₹${capFormatted} due on ${dueDateStr}.`;
+      await db.prepare(`
+        INSERT INTO notifications (user_id, title, message, type, is_read, created_at)
+        VALUES (?, ?, ?, 'repayment_alert', 0, ?)
+      `).run(target_user_id, notifTitle, notifMsg, now);
+    } catch (_) {}
+  }
+}
+
+// Create Repayment Alert (PostgreSQL & SQLite persistence)
 const createRepaymentAlert = async (req, res) => {
   const {
     target_contact,
@@ -126,6 +266,8 @@ const createRepaymentAlert = async (req, res) => {
     contact_id,
     person_id,
     contact_phone,
+    target_email,
+    email,
     maturity_date,
     due_date,
     memo_label,
@@ -135,6 +277,7 @@ const createRepaymentAlert = async (req, res) => {
     status = 'Pending'
   } = req.body;
 
+  const token = req.headers['authorization'] || req.headers['x-auth-token'];
   const resolvedMaturityDate = maturity_date || due_date;
   const resolvedMemo = memo_label || title || 'Repayment Alert';
   const resolvedContactId = contact_id || person_id || null;
@@ -152,19 +295,29 @@ const createRepaymentAlert = async (req, res) => {
 
   let resolvedTargetContact = target_contact || person_name || null;
   let resolvedPhone = contact_phone || null;
+  let resolvedEmail = target_email || email || null;
 
-  if (resolvedContactId && (!resolvedTargetContact || !resolvedPhone)) {
+  if (resolvedContactId) {
     try {
-      const contact = await db.prepare('SELECT name, phone FROM people WHERE id = ? AND user_id = ?').get(resolvedContactId, req.user.id);
+      const contact = await db.prepare('SELECT name, phone, email FROM people WHERE id = ? AND user_id = ?').get(resolvedContactId, req.user.id);
       if (contact) {
         if (!resolvedTargetContact) resolvedTargetContact = contact.name;
         if (!resolvedPhone) resolvedPhone = contact.phone;
+        if (!resolvedEmail) resolvedEmail = contact.email;
       }
     } catch (e) {}
   }
 
   if (!resolvedTargetContact) {
     resolvedTargetContact = 'Contact';
+  }
+
+  let resolvedTargetUserId = null;
+  if (resolvedEmail) {
+    try {
+      const tUser = await db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(resolvedEmail.trim());
+      if (tUser) resolvedTargetUserId = tUser.id;
+    } catch (_) {}
   }
 
   // Idempotency check: Reject duplicate concurrent requests within 5 seconds for the same contact/date/memo/cap
@@ -197,12 +350,16 @@ const createRepaymentAlert = async (req, res) => {
     }
   } catch (e) {}
 
+  const now = new Date().toISOString();
   const alert = await RepaymentAlert.create({
     user_id: req.user.id,
     business_id: req.user.business_id || null,
     contact_id: resolvedContactId,
     target_contact: resolvedTargetContact,
     contact_phone: resolvedPhone,
+    target_email: resolvedEmail,
+    target_user_id: resolvedTargetUserId,
+    dispatched_at: resolvedEmail ? now : null,
     maturity_date: resolvedMaturityDate,
     memo_label: resolvedMemo,
     claim_cap: parsedCap,
@@ -212,7 +369,6 @@ const createRepaymentAlert = async (req, res) => {
   // Also write to legacy people_reminders if person_id is available
   if (resolvedContactId) {
     try {
-      const now = new Date().toISOString();
       await db.prepare(`
         INSERT INTO people_reminders (person_id, user_id, title, message, amount, due_date, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -220,7 +376,75 @@ const createRepaymentAlert = async (req, res) => {
     } catch (e) {}
   }
 
-  return sendSuccess(res, alert, 'Repayment alert created', 201);
+  // Auto-dispatch email & notification to the intended user
+  try {
+    const currentUser = await db.prepare('SELECT id, username, business_name, email FROM users WHERE id = ?').get(req.user.id);
+    await sendRepaymentNotification({
+      target_email: resolvedEmail,
+      target_contact: resolvedTargetContact,
+      memo_label: resolvedMemo,
+      claim_cap: parsedCap,
+      maturity_date: resolvedMaturityDate,
+      target_user_id: resolvedTargetUserId
+    }, currentUser, token);
+  } catch (notifErr) {
+    console.warn('[Alert Notification Warning]:', notifErr.message);
+  }
+
+  return sendSuccess(res, alert, 'Repayment alert created and dispatched', 201);
+};
+
+// Dispatch or Re-dispatch Repayment Alert
+const dispatchRepaymentAlert = async (req, res) => {
+  const { id } = req.params;
+  const token = req.headers['authorization'] || req.headers['x-auth-token'];
+
+  await RepaymentAlert.ensureTable();
+  const alert = await db.prepare('SELECT * FROM repayment_alerts WHERE id = ?').get(id);
+  if (!alert) {
+    return sendError(res, 'Repayment alert not found', 404, 'NOT_FOUND');
+  }
+
+  let targetEmail = alert.target_email;
+  let targetUserId = alert.target_user_id;
+  let targetPhone = alert.contact_phone;
+
+  // Resolve target email and phone if missing
+  if (alert.contact_id && (!targetEmail || !targetPhone)) {
+    try {
+      const contact = await db.prepare('SELECT email, phone FROM people WHERE id = ?').get(alert.contact_id);
+      if (contact?.email && !targetEmail) targetEmail = contact.email;
+      if (contact?.phone && !targetPhone) targetPhone = contact.phone;
+    } catch (_) {}
+  }
+
+  if (targetEmail && !targetUserId) {
+    try {
+      const tUser = await db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(targetEmail.trim());
+      if (tUser) targetUserId = tUser.id;
+    } catch (_) {}
+  }
+
+  const currentUser = await db.prepare('SELECT id, username, business_name, email FROM users WHERE id = ?').get(req.user.id);
+  const now = new Date().toISOString();
+
+  await sendRepaymentNotification({
+    target_email: targetEmail,
+    target_contact: alert.target_contact,
+    memo_label: alert.memo_label,
+    claim_cap: alert.claim_cap,
+    maturity_date: alert.maturity_date,
+    target_user_id: targetUserId
+  }, currentUser, token);
+
+  // Mark as dispatched
+  await db.prepare(`
+    UPDATE repayment_alerts 
+    SET status = 'Dispatched', dispatched_at = ?, target_email = COALESCE(target_email, ?), target_user_id = COALESCE(target_user_id, ?)
+    WHERE id = ?
+  `).run(now, targetEmail, targetUserId, id);
+
+  return sendSuccess(res, { dispatched: true, target_email: targetEmail, target_phone: targetPhone }, 'Repayment alert dispatched successfully');
 };
 
 // Delete Repayment Alert
@@ -613,6 +837,7 @@ module.exports = {
   getAllTransactions,
   getAllReminders,
   createRepaymentAlert,
+  dispatchRepaymentAlert,
   deleteRepaymentAlert,
   updateRepaymentAlert,
   getAllRecords,

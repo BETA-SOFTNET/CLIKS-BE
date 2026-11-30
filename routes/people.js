@@ -4,6 +4,7 @@ const {
   getAllTransactions,
   getAllReminders,
   createRepaymentAlert,
+  dispatchRepaymentAlert,
   deleteRepaymentAlert,
   updateRepaymentAlert,
   getAllRecords,
@@ -30,6 +31,10 @@ router.get('/repayment-alerts', asyncHandler(getAllReminders));
 // POST   /people/reminders     — Dispatch / create a new repayment alert
 router.post('/reminders', asyncHandler(createRepaymentAlert));
 router.post('/repayment-alerts', asyncHandler(createRepaymentAlert));
+
+// POST   /people/reminders/:id/dispatch — Dispatch alert via email and in-app notification
+router.post('/reminders/:id/dispatch', asyncHandler(dispatchRepaymentAlert));
+router.post('/repayment-alerts/:id/dispatch', asyncHandler(dispatchRepaymentAlert));
 
 // DELETE /people/reminders/:id — Delete / dismiss a repayment alert
 router.delete('/reminders/:id', asyncHandler(deleteRepaymentAlert));

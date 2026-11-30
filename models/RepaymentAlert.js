@@ -16,6 +16,10 @@ async function ensureTable() {
           contact_id VARCHAR(255),
           target_contact VARCHAR(255) NOT NULL,
           contact_phone VARCHAR(50),
+          target_email VARCHAR(255),
+          target_user_id INTEGER,
+          is_incoming INTEGER DEFAULT 0,
+          dispatched_at TIMESTAMP,
           maturity_date DATE NOT NULL,
           memo_label VARCHAR(255) NOT NULL,
           claim_cap NUMERIC(15, 2) NOT NULL DEFAULT 0.00,
@@ -25,6 +29,10 @@ async function ensureTable() {
       `);
       try {
         await db.query(`CREATE INDEX IF NOT EXISTS idx_repayment_alerts_user ON repayment_alerts(user_id)`);
+        await db.query(`ALTER TABLE repayment_alerts ADD COLUMN IF NOT EXISTS target_email VARCHAR(255)`);
+        await db.query(`ALTER TABLE repayment_alerts ADD COLUMN IF NOT EXISTS target_user_id INTEGER`);
+        await db.query(`ALTER TABLE repayment_alerts ADD COLUMN IF NOT EXISTS is_incoming INTEGER DEFAULT 0`);
+        await db.query(`ALTER TABLE repayment_alerts ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP`);
       } catch (e) {}
     } else {
       if (db.raw && typeof db.raw.exec === 'function') {
@@ -36,6 +44,10 @@ async function ensureTable() {
             contact_id TEXT,
             target_contact TEXT NOT NULL,
             contact_phone TEXT,
+            target_email TEXT,
+            target_user_id INTEGER,
+            is_incoming INTEGER DEFAULT 0,
+            dispatched_at TEXT,
             maturity_date TEXT NOT NULL,
             memo_label TEXT NOT NULL,
             claim_cap REAL NOT NULL DEFAULT 0.00,
@@ -53,6 +65,10 @@ async function ensureTable() {
             contact_id TEXT,
             target_contact TEXT NOT NULL,
             contact_phone TEXT,
+            target_email TEXT,
+            target_user_id INTEGER,
+            is_incoming INTEGER DEFAULT 0,
+            dispatched_at TEXT,
             maturity_date TEXT NOT NULL,
             memo_label TEXT NOT NULL,
             claim_cap REAL NOT NULL DEFAULT 0.00,
@@ -64,6 +80,10 @@ async function ensureTable() {
           await db.prepare(`CREATE INDEX IF NOT EXISTS idx_repayment_alerts_user ON repayment_alerts(user_id)`).run();
         } catch (e) {}
       }
+      try { db.prepare(`ALTER TABLE repayment_alerts ADD COLUMN target_email TEXT`).run(); } catch (_) {}
+      try { db.prepare(`ALTER TABLE repayment_alerts ADD COLUMN target_user_id INTEGER`).run(); } catch (_) {}
+      try { db.prepare(`ALTER TABLE repayment_alerts ADD COLUMN is_incoming INTEGER DEFAULT 0`).run(); } catch (_) {}
+      try { db.prepare(`ALTER TABLE repayment_alerts ADD COLUMN dispatched_at TEXT`).run(); } catch (_) {}
     }
     tableEnsured = true;
   } catch (err) {
@@ -82,6 +102,10 @@ const RepaymentAlert = {
       contact_id = null,
       target_contact,
       contact_phone = null,
+      target_email = null,
+      target_user_id = null,
+      is_incoming = 0,
+      dispatched_at = null,
       maturity_date,
       memo_label,
       claim_cap = 0,
@@ -94,6 +118,10 @@ const RepaymentAlert = {
       contact_id ? String(contact_id) : null,
       target_contact || 'Contact',
       contact_phone || null,
+      target_email || null,
+      target_user_id || null,
+      is_incoming ? 1 : 0,
+      dispatched_at || null,
       maturity_date,
       memo_label || 'Repayment Alert',
       Number(claim_cap) || 0,
@@ -102,8 +130,9 @@ const RepaymentAlert = {
     const result = await db.prepare(`
       INSERT INTO repayment_alerts (
         user_id, business_id, contact_id, target_contact, contact_phone,
+        target_email, target_user_id, is_incoming, dispatched_at,
         maturity_date, memo_label, claim_cap, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(...params);
 
     const newId = result?.lastInsertRowid || result?.id || null;
@@ -116,6 +145,10 @@ const RepaymentAlert = {
       target_contact: target_contact || 'Contact',
       person_name: target_contact || 'Contact',
       contact_phone,
+      target_email,
+      target_user_id,
+      is_incoming: is_incoming ? 1 : 0,
+      dispatched_at,
       maturity_date,
       due_date: maturity_date,
       memo_label: memo_label || 'Repayment Alert',
@@ -130,30 +163,65 @@ const RepaymentAlert = {
   async getAll(userId) {
     await ensureTable();
     try {
+      let userEmail = '';
+      try {
+        const u = await db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+        userEmail = (u?.email || '').trim().toLowerCase();
+      } catch (_) {}
+
       const rows = await db.prepare(`
         SELECT * FROM repayment_alerts 
         WHERE user_id = ? 
+           OR target_user_id = ? 
+           OR (target_email IS NOT NULL AND LOWER(target_email) = ?)
         ORDER BY created_at DESC, maturity_date DESC, id DESC
-      `).all(String(userId));
+      `).all(String(userId), userId, userEmail);
 
-      return (rows || []).map(r => ({
-        id: r.id,
-        user_id: r.user_id,
-        business_id: r.business_id,
-        contact_id: r.contact_id,
-        person_id: r.contact_id,
-        target_contact: r.target_contact,
-        person_name: r.target_contact,
-        contact_phone: r.contact_phone,
-        maturity_date: r.maturity_date,
-        due_date: r.maturity_date,
-        memo_label: r.memo_label,
-        title: r.memo_label,
-        claim_cap: Number(r.claim_cap) || 0,
-        amount: Number(r.claim_cap) || 0,
-        status: r.status || 'Pending',
-        created_at: r.created_at
-      }));
+      // Cache sender names to display properly for incoming alerts
+      const senderCache = {};
+
+      const mapped = [];
+      for (const r of (rows || [])) {
+        const isIncoming = String(r.user_id) !== String(userId);
+        let displayName = r.target_contact;
+        if (isIncoming) {
+          if (!senderCache[r.user_id]) {
+            try {
+              const sender = await db.prepare('SELECT username, business_name FROM users WHERE id = ?').get(r.user_id);
+              senderCache[r.user_id] = sender?.business_name || sender?.username || 'Connected Peer';
+            } catch (_) {
+              senderCache[r.user_id] = 'Connected Peer';
+            }
+          }
+          displayName = senderCache[r.user_id];
+        }
+
+        mapped.push({
+          id: r.id,
+          user_id: r.user_id,
+          business_id: r.business_id,
+          contact_id: r.contact_id,
+          person_id: r.contact_id,
+          target_contact: displayName,
+          person_name: displayName,
+          sender_name: isIncoming ? senderCache[r.user_id] : null,
+          is_incoming: isIncoming ? 1 : 0,
+          contact_phone: r.contact_phone,
+          target_email: r.target_email,
+          target_user_id: r.target_user_id,
+          dispatched_at: r.dispatched_at,
+          maturity_date: r.maturity_date,
+          due_date: r.maturity_date,
+          memo_label: r.memo_label,
+          title: r.memo_label,
+          claim_cap: Number(r.claim_cap) || 0,
+          amount: Number(r.claim_cap) || 0,
+          status: r.status || 'Pending',
+          created_at: r.created_at
+        });
+      }
+
+      return mapped;
     } catch (e) {
       console.error('Error fetching repayment_alerts:', e.message);
       return [];
@@ -163,10 +231,16 @@ const RepaymentAlert = {
   async delete(id, userId) {
     await ensureTable();
     try {
+      let userEmail = '';
+      try {
+        const u = await db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+        userEmail = (u?.email || '').trim().toLowerCase();
+      } catch (_) {}
+
       await db.prepare(`
         DELETE FROM repayment_alerts 
-        WHERE id = ? AND user_id = ?
-      `).run(id, String(userId));
+        WHERE id = ? AND (user_id = ? OR target_user_id = ? OR (target_email IS NOT NULL AND LOWER(target_email) = ?))
+      `).run(id, String(userId), userId, userEmail);
       return true;
     } catch (e) {
       console.error('Error deleting repayment_alert:', e.message);
@@ -177,11 +251,17 @@ const RepaymentAlert = {
   async updateStatus(id, userId, status) {
     await ensureTable();
     try {
+      let userEmail = '';
+      try {
+        const u = await db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+        userEmail = (u?.email || '').trim().toLowerCase();
+      } catch (_) {}
+
       await db.prepare(`
         UPDATE repayment_alerts 
         SET status = ? 
-        WHERE id = ? AND user_id = ?
-      `).run(status, id, String(userId));
+        WHERE id = ? AND (user_id = ? OR target_user_id = ? OR (target_email IS NOT NULL AND LOWER(target_email) = ?))
+      `).run(status, id, String(userId), userId, userEmail);
       return true;
     } catch (e) {
       console.error('Error updating repayment_alert status:', e.message);

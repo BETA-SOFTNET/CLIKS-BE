@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getPlannedPayments, createPlannedPayment, getPlannedPayment, updatePlannedPayment, markPlannedPaymentPaid, deletePlannedPayment } = require('../controllers/plannedPaymentsController');
+const { getPlannedPayments, createPlannedPayment, getPlannedPayment, updatePlannedPayment, markPlannedPaymentPaid, sendPlannedPaymentMail, deletePlannedPayment } = require('../controllers/plannedPaymentsController');
 
 // GET    /planned-payments                    — List all planned payments (filterable by status, category)
 router.get('/', getPlannedPayments);
@@ -16,6 +16,9 @@ router.patch('/:id', updatePlannedPayment);
 
 // PATCH  /planned-payments/:id/mark-paid      — Mark a planned payment as paid
 router.patch('/:id/mark-paid', markPlannedPaymentPaid);
+
+// POST   /planned-payments/:id/send-mail      — Manually send email notification to intended recipient
+router.post('/:id/send-mail', sendPlannedPaymentMail);
 
 // DELETE /planned-payments/:id                — Delete a planned payment
 router.delete('/:id', deletePlannedPayment);

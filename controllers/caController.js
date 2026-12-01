@@ -1978,7 +1978,13 @@ const caController = {
     getTeamMembers: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
-            const list = await db.prepare("SELECT * FROM ca_team_members WHERE ca_user_id = ? ORDER BY id DESC").all(req.user.id);
+            const list = await db.prepare(`
+                SELECT m.*, u.id as user_id
+                FROM ca_team_members m
+                LEFT JOIN users u ON LOWER(m.email) = LOWER(u.email)
+                WHERE m.ca_user_id = ?
+                ORDER BY m.id DESC
+            `).all(req.user.id);
             return sendSuccess(res, list, 'Team members retrieved');
         } catch (error) {
             console.error('[CA getTeamMembers Error]', error);
@@ -3753,12 +3759,17 @@ const caController = {
     },
 
     addNotification: async (req, res) => {
-        const { receiverId, type, title, message, relatedTaskId } = req.body;
+        const { receiverId, receiverEmail, type, title, message, relatedTaskId } = req.body;
         if (!title || !message) return sendError(res, 'Title and message are required', 400);
 
         try {
             const userId = req.user?.id || req.user?.userId;
-            const targetUserId = receiverId || userId;
+            let resolvedReceiverId = receiverId || null;
+            if (!resolvedReceiverId && receiverEmail) {
+                const targetUser = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(String(receiverEmail).trim());
+                if (targetUser) resolvedReceiverId = targetUser.id;
+            }
+            const targetUserId = resolvedReceiverId || userId;
             const now = new Date().toISOString();
             let result;
             try {

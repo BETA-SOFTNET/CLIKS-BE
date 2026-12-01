@@ -6,10 +6,18 @@ const { paginate } = require('../utils/pagination');
 // Auto-run schema migrations to ensure all required fields exist
 const initTable = async () => {
   try {
-    const rawDb = db.raw || db;
-    try { await rawDb.exec('ALTER TABLE planned_payments ADD COLUMN description TEXT'); } catch (e) {}
-    try { await rawDb.exec("ALTER TABLE planned_payments ADD COLUMN frequency TEXT DEFAULT 'one_time'"); } catch (e) {}
-    try { await rawDb.exec('ALTER TABLE planned_payments ADD COLUMN last_reminder_at TEXT'); } catch (e) {}
+    const rawDb = db.raw;
+    if (rawDb && typeof rawDb.exec === 'function') {
+      try { rawDb.exec('ALTER TABLE planned_payments ADD COLUMN description TEXT'); } catch (e) {}
+      try { rawDb.exec("ALTER TABLE planned_payments ADD COLUMN frequency TEXT DEFAULT 'one_time'"); } catch (e) {}
+      try { rawDb.exec('ALTER TABLE planned_payments ADD COLUMN last_reminder_at TEXT'); } catch (e) {}
+      try { rawDb.exec('ALTER TABLE planned_payments ADD COLUMN recipient_email TEXT'); } catch (e) {}
+    } else {
+      try { await db.query('ALTER TABLE planned_payments ADD COLUMN IF NOT EXISTS description TEXT'); } catch (e) {}
+      try { await db.query("ALTER TABLE planned_payments ADD COLUMN IF NOT EXISTS frequency VARCHAR(50) DEFAULT 'one_time'"); } catch (e) {}
+      try { await db.query('ALTER TABLE planned_payments ADD COLUMN IF NOT EXISTS last_reminder_at TEXT'); } catch (e) {}
+      try { await db.query('ALTER TABLE planned_payments ADD COLUMN IF NOT EXISTS recipient_email VARCHAR(255)'); } catch (e) {}
+    }
   } catch (err) {
     console.warn('[Planned Payments Controller] Table init note:', err.message);
   }
@@ -40,19 +48,33 @@ const calculateNextDueDate = (currentDueDateStr, frequency = 'monthly') => {
   return `${y}-${m}-${d}`;
 };
 
-// Send email notification to user and linked contact via BNX Mail API
-const sendPlannedPaymentNotification = async ({ user, person, payment, actionType = 'SCHEDULED', nextPayment = null, authHeader = null }) => {
+// Send email notification to intended contact and user via BNX Mail API
+const sendPlannedPaymentNotification = async ({
+  user,
+  person,
+  payment,
+  actionType = 'SCHEDULED',
+  nextPayment = null,
+  bnxToken = null,
+  targetEmailOverride = null,
+  customMessage = null
+}) => {
   const recipientEmails = [];
-  if (user?.email && user.email.includes('@')) {
-    recipientEmails.push(user.email);
-  }
-  if (person?.email && person.email.includes('@') && !recipientEmails.includes(person.email)) {
-    recipientEmails.push(person.email);
+  const intendedEmail = (targetEmailOverride || payment?.recipient_email || person?.email || '').trim().toLowerCase();
+
+  if (intendedEmail && intendedEmail.includes('@')) {
+    recipientEmails.push(intendedEmail);
   }
 
-  if (recipientEmails.length === 0) {
-    console.log('[Planned Payment Notification] No recipient emails found, skipping mail send.');
-    return;
+  // On automated scheduling / paid events, also notify the owner if they have a valid @bnxmail.com email
+  // On manual reminder send, prioritize the intended counterparty email (fallback to owner only if no payee email exists)
+  const ownerEmail = (user?.email || '').trim().toLowerCase();
+  if (ownerEmail && ownerEmail.includes('@')) {
+    if (actionType !== 'MANUAL' && ownerEmail.endsWith('@bnxmail.com') && !recipientEmails.includes(ownerEmail)) {
+      recipientEmails.push(ownerEmail);
+    } else if (recipientEmails.length === 0) {
+      recipientEmails.push(ownerEmail);
+    }
   }
 
   const isSend = String(payment.type || 'SEND').toUpperCase() === 'SEND';
@@ -63,6 +85,7 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
     : payment.frequency === 'yearly' ? 'Yearly' 
     : payment.frequency === 'quarterly' ? 'Quarterly'
     : 'One-Time';
+  const senderName = user?.business_name || user?.username || 'Cliks Business Finance';
 
   let subject = '';
   let heading = '';
@@ -72,8 +95,8 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
     subject = `[CLIKS Planner] Scheduled Payment: ${payment.name} (${formattedAmount})`;
     heading = `Payment Scheduled: ${payment.name}`;
     subtext = payment.frequency === 'monthly'
-      ? `A new recurring monthly payment has been scheduled in your CLIKS Business Payments Planner.`
-      : `A new payment has been scheduled in your CLIKS Business Payments Planner.`;
+      ? `A new recurring monthly payment has been scheduled by ${senderName} in CLIKS Business Payments Planner.`
+      : `A new payment has been scheduled by ${senderName} in CLIKS Business Payments Planner.`;
   } else if (actionType === 'PAID_RECURRING') {
     subject = `[CLIKS Planner] Payment Marked as Paid: ${payment.name} (Next Cycle Scheduled)`;
     heading = `Payment Completed & Next Cycle Scheduled`;
@@ -82,10 +105,14 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
     subject = `[CLIKS Planner] Payment Completed: ${payment.name} (${formattedAmount})`;
     heading = `Payment Completed: ${payment.name}`;
     subtext = `Payment of ${formattedAmount} for "${payment.name}" has been marked as paid.`;
-  } else if (actionType === 'REMINDER') {
-    subject = `[CLIKS Reminder] Payment Due: ${payment.name} (${formattedAmount})`;
-    heading = `Upcoming Payment Reminder: ${payment.name}`;
-    subtext = `This is a friendly reminder that your planned payment of ${formattedAmount} is due on ${payment.due_date}.`;
+  } else if (actionType === 'MANUAL' || actionType === 'REMINDER') {
+    subject = `[CLIKS Reminder] ${isSend ? 'Scheduled Payment Notice' : 'Payment Collection Reminder'}: ${payment.name} (${formattedAmount})`;
+    heading = `Payment Notification: ${payment.name}`;
+    subtext = customMessage && customMessage.trim()
+      ? customMessage.trim()
+      : (isSend
+          ? `${senderName} has shared a scheduled outward payment notification of ${formattedAmount} (due on ${payment.due_date}).`
+          : `${senderName} has sent a friendly reminder regarding the scheduled collection of ${formattedAmount} due on ${payment.due_date}.`);
   }
 
   const htmlBody = `
@@ -151,12 +178,12 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
           </table>
           ${payment.frequency === 'monthly' ? `
             <div style="background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 10px; padding: 12px; margin-top: 18px; font-size: 13px; color: #6b21a8;">
-              💡 <strong>Monthly Recurring Protection:</strong> This payment (e.g. Rent, EMI, Retainer) repeats every month. When you mark this month's payment as paid in CLIKS, the next monthly cycle will automatically be scheduled.
+              💡 <strong>Monthly Recurring Protection:</strong> This payment (e.g. Rent, EMI, Retainer) repeats every month. When marked as paid in CLIKS, the next monthly cycle is automatically scheduled.
             </div>
           ` : ''}
         </div>
         <div class="footer">
-          Generated automatically by CLIKS Business Platform • Payments & Financial Planner<br>
+          Sent via CLIKS Business Platform &amp; BNX Mail Gateway<br>
           Keep your business finances, rent, and scheduled transfers organized seamlessly.
         </div>
       </div>
@@ -164,33 +191,52 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
     </html>
   `;
 
-  // Send via BNX Mail API (matching marketingController.js and mailController.js)
-  try {
-    let auth = authHeader;
-    if (auth && !auth.startsWith('Bearer ')) {
-      auth = `Bearer ${auth}`;
+  const sent = [];
+  const failed = [];
+  let skippedReason = null;
+
+  if (recipientEmails.length === 0) {
+    skippedReason = 'No valid recipient email address configured.';
+    console.log('[Planned Payment Notification] No recipient emails found, skipping mail send.');
+  } else {
+    let cleanBnxAuth = bnxToken ? String(bnxToken).trim() : null;
+    if (cleanBnxAuth && !cleanBnxAuth.startsWith('Bearer ')) {
+      cleanBnxAuth = `Bearer ${cleanBnxAuth}`;
     }
 
-    await axios.post('https://api.bnxmail.com/api/mail/bulk-send', {
-      recipients: recipientEmails,
-      subject,
-      body: htmlBody,
-      isHtml: true
-    }, {
-      headers: auth ? { 'Authorization': auth, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' },
-      timeout: 8000
-    }).catch(e => {
-      console.log('[Planned Payment Mail Note]:', e.message);
-    });
-    console.log(`[Planned Payment Notification] Dispatched "${subject}" to ${recipientEmails.join(', ')}`);
-  } catch (err) {
-    console.warn('[Planned Payment Notification Warning]:', err.message);
+    if (!cleanBnxAuth) {
+      skippedReason = 'BNX Mail authentication token not provided.';
+    } else {
+      for (const toEmail of recipientEmails) {
+        try {
+          await axios.post('https://api.bnxmail.com/api/mail/send', {
+            to: toEmail,
+            subject,
+            body: htmlBody,
+            isHtml: true,
+            fromName: senderName
+          }, {
+            headers: {
+              'Authorization': cleanBnxAuth,
+              'Content-Type': 'application/json'
+            },
+            timeout: 8000
+          });
+          sent.push(toEmail);
+          console.log(`[Planned Payment Notification] Dispatched "${subject}" to ${toEmail}`);
+        } catch (err) {
+          const errMsg = err?.response?.data?.message || err.message || 'BNX Mail error';
+          failed.push({ email: toEmail, error: errMsg });
+          console.warn(`[Planned Payment Mail Warning] Failed for ${toEmail}:`, errMsg);
+        }
+      }
+    }
   }
 
   // Create in-app notification record
   try {
     const notifTitle = heading;
-    const notifMsg = `${payment.name} (${formattedAmount}) scheduled for ${payment.due_date}.`;
+    const notifMsg = `${payment.name} (${formattedAmount}) due on ${payment.due_date}.`;
     await db.prepare(`
       INSERT INTO notifications (user_id, title, message, type, is_read, created_at)
       VALUES (?, ?, ?, 'payment_plan', 0, ?)
@@ -210,6 +256,18 @@ const sendPlannedPaymentNotification = async ({ user, person, payment, actionTyp
       io.emit('planned-payment-update', { paymentId: payment.id, status: payment.status });
     }
   } catch (e) {}
+
+  return {
+    sent,
+    failed,
+    skippedReason,
+    intendedRecipients: recipientEmails,
+    emailPayload: {
+      subject,
+      htmlBody,
+      fromName: senderName
+    }
+  };
 };
 
 // Background scheduler checking for due planned payments and sending reminders
@@ -272,7 +330,7 @@ const getPlannedPayments = async (req, res) => {
 };
 
 const createPlannedPayment = async (req, res) => {
-  const { account_id, name, amount, due_date, frequency, category, status = 'pending', type, person_id, description, notes, remark } = req.body;
+  const { account_id, name, amount, due_date, frequency, category, status = 'pending', type, person_id, recipient_email, description, notes, remark, bnxToken } = req.body;
   if (!name || amount === undefined || amount === null || !due_date) return sendError(res, 'Name, amount, and due_date are required', 400, 'BAD_REQUEST');
 
   const numAmount = parseFloat(amount);
@@ -288,36 +346,51 @@ const createPlannedPayment = async (req, res) => {
     resolvedFrequency = 'monthly';
   }
 
+  let person = null;
+  if (person_id) {
+    person = await db.prepare('SELECT id, name, email, phone FROM people WHERE id = ?').get(person_id);
+  }
+
+  const resolvedEmail = (recipient_email && String(recipient_email).trim())
+    ? String(recipient_email).trim().toLowerCase()
+    : (person?.email ? String(person.email).trim().toLowerCase() : null);
+
   const resolvedDescription = description || notes || remark || null;
   const now = new Date().toISOString();
   const stmt = db.prepare(`
-    INSERT INTO planned_payments (user_id, account_id, name, description, amount, due_date, frequency, category, status, type, person_id, created_at, updated_at) 
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO planned_payments (user_id, account_id, name, description, amount, due_date, frequency, category, status, type, person_id, recipient_email, created_at, updated_at) 
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const info = await stmt.run(req.user.id, account_id || null, name, resolvedDescription, numAmount, due_date, resolvedFrequency, category || null, status, type || 'SEND', person_id || null, now, now);
+  const info = await stmt.run(req.user.id, account_id || null, name, resolvedDescription, numAmount, due_date, resolvedFrequency, category || null, status, type || 'SEND', person_id || null, resolvedEmail, now, now);
   
-  const newItem = await db.prepare('SELECT * FROM planned_payments WHERE id = ?').get(info.lastInsertRowid);
+  const newItem = await db.prepare(`
+    SELECT pp.*, p.name as person_name, p.email as person_email, p.phone as person_phone 
+    FROM planned_payments pp 
+    LEFT JOIN people p ON pp.person_id = p.id 
+    WHERE pp.id = ?
+  `).get(info.lastInsertRowid);
 
-  // Send email notification to user and linked contact
+  // Send email notification to intended contact and user
+  let mailStatus = null;
   try {
-    const user = await db.prepare('SELECT id, username, email FROM users WHERE id = ?').get(req.user.id);
-    let person = null;
-    if (person_id) {
-      person = await db.prepare('SELECT id, name, email, phone FROM people WHERE id = ?').get(person_id);
-    }
-    const token = req.headers['authorization'] || req.headers['x-auth-token'];
-    sendPlannedPaymentNotification({
+    const user = await db.prepare('SELECT id, username, business_name, email FROM users WHERE id = ?').get(req.user.id);
+    const resolvedBnxToken = bnxToken || req.headers['x-bnx-token'] || null;
+    mailStatus = await sendPlannedPaymentNotification({
       user,
       person,
       payment: newItem,
       actionType: 'SCHEDULED',
-      authHeader: token
+      bnxToken: resolvedBnxToken
     });
   } catch (err) {
     console.warn('[Planned Payment Controller] Notification dispatch note:', err.message);
   }
 
-  return sendSuccess(res, newItem, 'Planned payment created and email notification dispatched', 201);
+  const msg = mailStatus?.sent?.length
+    ? `Planned payment scheduled and notification sent to ${mailStatus.sent.join(', ')}`
+    : 'Planned payment scheduled successfully';
+
+  return sendSuccess(res, { ...newItem, mailStatus }, msg, 201);
 };
 
 const getPlannedPayment = async (req, res) => {
@@ -344,7 +417,7 @@ const updatePlannedPayment = async (req, res) => {
 
   const updates = [];
   const params = [];
-  const allowedFields = ['account_id', 'name', 'description', 'amount', 'due_date', 'frequency', 'category', 'status', 'type', 'person_id'];
+  const allowedFields = ['account_id', 'name', 'description', 'amount', 'due_date', 'frequency', 'category', 'status', 'type', 'person_id', 'recipient_email'];
   
   for (const field of allowedFields) {
     if (req.body[field] !== undefined) {
@@ -368,9 +441,17 @@ const markPlannedPaymentPaid = async (req, res) => {
   const item = await db.prepare('SELECT * FROM planned_payments WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
   if (!item) return sendError(res, 'Planned payment not found', 404, 'NOT_FOUND');
 
+  if (String(item.status || '').toLowerCase() === 'paid') {
+    return sendError(res, 'This payment is already marked as paid.', 409, 'ALREADY_PAID');
+  }
+
   const now = new Date().toISOString();
-  await db.prepare(`UPDATE planned_payments SET status = 'paid', updated_at = ? WHERE id = ? AND user_id = ?`)
+  const updateInfo = await db.prepare(`UPDATE planned_payments SET status = 'paid', updated_at = ? WHERE id = ? AND user_id = ? AND LOWER(COALESCE(status, 'pending')) != 'paid'`)
     .run(now, req.params.id, req.user.id);
+
+  if (!updateInfo || updateInfo.changes === 0) {
+    return sendError(res, 'This payment is already marked as paid.', 409, 'ALREADY_PAID');
+  }
 
   const updatedItem = await db.prepare('SELECT * FROM planned_payments WHERE id = ?').get(req.params.id);
 
@@ -379,33 +460,44 @@ const markPlannedPaymentPaid = async (req, res) => {
   if (isRecurring) {
     const nextDueDate = calculateNextDueDate(item.due_date, item.frequency);
     if (nextDueDate) {
-      const nextStmt = db.prepare(`
-        INSERT INTO planned_payments (user_id, account_id, name, description, amount, due_date, frequency, category, status, type, person_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
-      `);
-      const nextInfo = await nextStmt.run(
-        req.user.id, item.account_id, item.name, item.description, item.amount, nextDueDate, item.frequency, item.category, item.type, item.person_id, now, now
-      );
-      nextRecurringItem = await db.prepare('SELECT * FROM planned_payments WHERE id = ?').get(nextInfo.lastInsertRowid);
-      console.log(`[Recurring Payment] Advanced monthly/recurring payment #${item.id} -> #${nextRecurringItem.id} due on ${nextDueDate}`);
+      // Prevent duplicate next cycle creation
+      const existingNext = await db.prepare(`
+        SELECT * FROM planned_payments 
+        WHERE user_id = ? AND name = ? AND due_date = ? AND amount = ? AND COALESCE(type, 'SEND') = COALESCE(?, 'SEND') AND LOWER(COALESCE(status, 'pending')) = 'pending'
+      `).get(req.user.id, item.name, nextDueDate, item.amount, item.type);
+
+      if (existingNext) {
+        nextRecurringItem = existingNext;
+      } else {
+        const nextStmt = db.prepare(`
+          INSERT INTO planned_payments (user_id, account_id, name, description, amount, due_date, frequency, category, status, type, person_id, recipient_email, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+        `);
+        const nextInfo = await nextStmt.run(
+          req.user.id, item.account_id, item.name, item.description, item.amount, nextDueDate, item.frequency, item.category, item.type, item.person_id, item.recipient_email || null, now, now
+        );
+        nextRecurringItem = await db.prepare('SELECT * FROM planned_payments WHERE id = ?').get(nextInfo.lastInsertRowid);
+        console.log(`[Recurring Payment] Advanced monthly/recurring payment #${item.id} -> #${nextRecurringItem.id} due on ${nextDueDate}`);
+      }
     }
   }
 
   // Send paid & next recurring cycle notification
+  let mailStatus = null;
   try {
-    const user = await db.prepare('SELECT id, username, email FROM users WHERE id = ?').get(req.user.id);
+    const user = await db.prepare('SELECT id, username, business_name, email FROM users WHERE id = ?').get(req.user.id);
     let person = null;
     if (item.person_id) {
       person = await db.prepare('SELECT id, name, email, phone FROM people WHERE id = ?').get(item.person_id);
     }
-    const token = req.headers['authorization'] || req.headers['x-auth-token'];
-    sendPlannedPaymentNotification({
+    const resolvedBnxToken = req.body?.bnxToken || req.headers['x-bnx-token'] || null;
+    mailStatus = await sendPlannedPaymentNotification({
       user,
       person,
       payment: updatedItem,
       actionType: isRecurring ? 'PAID_RECURRING' : 'PAID',
       nextPayment: nextRecurringItem,
-      authHeader: token
+      bnxToken: resolvedBnxToken
     });
   } catch (err) {
     console.warn('[Planned Payment Controller] Paid notification note:', err.message);
@@ -413,8 +505,65 @@ const markPlannedPaymentPaid = async (req, res) => {
 
   return sendSuccess(res, { 
     ...updatedItem, 
-    nextRecurringPayment: nextRecurringItem 
+    nextRecurringPayment: nextRecurringItem,
+    mailStatus
   }, isRecurring ? `Payment marked as paid and next monthly payment scheduled for ${nextRecurringItem?.due_date}` : 'Planned payment marked as paid');
+};
+
+const sendPlannedPaymentMail = async (req, res) => {
+  const item = await db.prepare('SELECT * FROM planned_payments WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!item) return sendError(res, 'Planned payment not found', 404, 'NOT_FOUND');
+
+  const { to, message, bnxToken } = req.body || {};
+  let person = null;
+  if (item.person_id) {
+    person = await db.prepare('SELECT id, name, email, phone FROM people WHERE id = ?').get(item.person_id);
+  }
+
+  const targetEmail = (to || item.recipient_email || person?.email || '').trim().toLowerCase();
+  if (!targetEmail || !targetEmail.includes('@')) {
+    return sendError(res, 'Please provide a valid recipient email address (e.g. user@bnxmail.com).', 400, 'BAD_REQUEST');
+  }
+
+  const now = new Date().toISOString();
+  // Persist recipient_email if provided and previously empty or updated
+  if (to && String(to).trim().toLowerCase() !== String(item.recipient_email || '').trim().toLowerCase()) {
+    await db.prepare('UPDATE planned_payments SET recipient_email = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(targetEmail, now, req.params.id, req.user.id);
+    item.recipient_email = targetEmail;
+  }
+
+  const user = await db.prepare('SELECT id, username, business_name, email FROM users WHERE id = ?').get(req.user.id);
+  const resolvedBnxToken = bnxToken || req.headers['x-bnx-token'] || null;
+
+  const mailStatus = await sendPlannedPaymentNotification({
+    user,
+    person,
+    payment: item,
+    actionType: 'MANUAL',
+    bnxToken: resolvedBnxToken,
+    targetEmailOverride: targetEmail,
+    customMessage: message || null
+  });
+
+  if (mailStatus?.sent?.length > 0) {
+    await db.prepare('UPDATE planned_payments SET last_reminder_at = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(now.split('T')[0], now, req.params.id, req.user.id);
+  }
+
+  const updatedItem = await db.prepare(`
+    SELECT pp.*, p.name as person_name, p.email as person_email, p.phone as person_phone 
+    FROM planned_payments pp 
+    LEFT JOIN people p ON pp.person_id = p.id 
+    WHERE pp.id = ?
+  `).get(req.params.id);
+
+  return sendSuccess(res, {
+    payment: updatedItem,
+    mailStatus
+  }, mailStatus?.sent?.length > 0
+    ? `Notification email sent to ${mailStatus.sent.join(', ')}`
+    : (mailStatus?.skippedReason || 'Email payload prepared for client dispatch'));
 };
 
 const deletePlannedPayment = async (req, res) => {
@@ -431,5 +580,6 @@ module.exports = {
   getPlannedPayment, 
   updatePlannedPayment, 
   markPlannedPaymentPaid, 
+  sendPlannedPaymentMail,
   deletePlannedPayment 
 };

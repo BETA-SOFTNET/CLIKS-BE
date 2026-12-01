@@ -84,7 +84,9 @@ const corsOptions = {
     'x-branch',
     'X-Branch',
     'branch-id',
-    'Branch-Id'
+    'Branch-Id',
+    'x-bnx-token',
+    'X-Bnx-Token'
   ],
   exposedHeaders: ['Content-Length', 'Content-Range', 'X-API-Version', 'Authorization', 'x-branch-id', 'X-Branch-Id']
 };

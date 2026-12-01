@@ -14,6 +14,7 @@ router.post('/invitations/:id/accept', caController.acceptInvitation);
 router.delete('/invitations/:id', caController.revokeInvitation);
 
 // Practice Workspace Management Endpoints
+router.get('/lookup-user', caController.lookupUserByEmail);
 router.get('/clients', caController.getClients);
 router.post('/clients', caController.addClient);
 router.get('/clients/:id/documents', caController.getClientDocuments);

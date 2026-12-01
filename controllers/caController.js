@@ -31,6 +31,38 @@ function decrypt(text) {
     }
 }
 
+async function resolveClientForCa(db, clientIdParam, caUserId) {
+    const raw = String(clientIdParam || '').trim();
+    if (!raw) return null;
+
+    if (raw.startsWith('db-')) {
+        const invId = parseInt(raw.slice(3), 10);
+        if (!invId) return null;
+        const inv = await db.prepare("SELECT * FROM ca_invitations WHERE id = ?").get(invId);
+        if (!inv) return null;
+        const matchingClient = await db.prepare(`
+            SELECT * FROM ca_clients
+            WHERE ca_user_id = ? AND (business_owner_id = ? OR LOWER(email) = LOWER(?))
+            ORDER BY id DESC LIMIT 1
+        `).get(caUserId, inv.sender_id || -1, inv.sender_email || '');
+        if (matchingClient) return matchingClient;
+        return {
+            id: null,
+            ca_user_id: caUserId,
+            business_owner_id: inv.sender_id || null,
+            email: inv.sender_email || '',
+            name: inv.sender_name || inv.sender_email || 'Business Client',
+            gst_share_status: 'Not Shared'
+        };
+    }
+
+    const numericId = parseInt(raw, 10);
+    if (!numericId) return null;
+    const direct = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(numericId, caUserId);
+    if (direct) return direct;
+    return await db.prepare("SELECT * FROM ca_clients WHERE business_owner_id = ? AND ca_user_id = ? ORDER BY id DESC LIMIT 1").get(numericId, caUserId);
+}
+
 const initTableAndColumns = async () => {
     try {
         const dbType = process.env.DB_TYPE || 'sqlite';
@@ -925,6 +957,38 @@ const caController = {
     },
 
     // --- NEW PRACTICE WORKSPACE ENDPOINTS ---
+    lookupUserByEmail: async (req, res) => {
+        const email = (req.query.email || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) {
+            return sendSuccess(res, { found: false }, 'Enter a valid email to look up');
+        }
+        try {
+            const user = await db.prepare(`
+                SELECT id, username, business_name, email, role
+                FROM users
+                WHERE LOWER(email) = LOWER(?)
+            `).get(email);
+
+            if (!user) {
+                return sendSuccess(res, { found: false, email }, 'No registered Cliks account found for this email');
+            }
+
+            const displayName = user.business_name || user.username || user.email.split('@')[0];
+            return sendSuccess(res, {
+                found: true,
+                id: user.id,
+                email: user.email,
+                name: displayName,
+                username: user.username,
+                businessName: user.business_name,
+                role: user.role
+            }, 'Registered user found');
+        } catch (error) {
+            console.error('[CA lookupUserByEmail Error]', error);
+            return sendError(res, 'Failed to look up user by email', 500);
+        }
+    },
+
     getClients: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
@@ -947,25 +1011,70 @@ const caController = {
     },
     addClient: async (req, res) => {
         const { name, email, status, regime, income } = req.body;
-        if (!name) return sendError(res, 'Client name is required', 400);
+        if (!name && !email) return sendError(res, 'Client name or email is required', 400);
         try {
             const pending_filings = status === 'Active' ? 0 : 1;
             const cleanEmail = email ? email.trim().toLowerCase() : '';
             let businessOwnerId = null;
+            let resolvedName = (name || '').trim();
+
             if (cleanEmail) {
-                const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = ?").get(cleanEmail);
-                if (owner) businessOwnerId = owner.id;
+                const owner = await db.prepare("SELECT id, username, business_name FROM users WHERE LOWER(email) = ?").get(cleanEmail);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    const accountName = (owner.business_name || owner.username || '').trim();
+                    if (accountName) {
+                        resolvedName = accountName;
+                    }
+                }
             }
+            if (!resolvedName) {
+                resolvedName = cleanEmail ? cleanEmail.split('@')[0] : 'Client';
+            }
+
+            // Avoid duplicate records for the same (ca_user_id, email)
+            if (cleanEmail) {
+                const existingClient = await db.prepare(`
+                    SELECT * FROM ca_clients
+                    WHERE ca_user_id = ? AND LOWER(email) = LOWER(?)
+                `).get(req.user.id, cleanEmail);
+                if (existingClient) {
+                    await db.prepare(`
+                        UPDATE ca_clients
+                        SET name = ?, business_owner_id = COALESCE(?, business_owner_id), status = ?, regime = ?, income = ?
+                        WHERE id = ?
+                    `).run(
+                        resolvedName,
+                        businessOwnerId,
+                        status || existingClient.status || 'Active',
+                        regime || existingClient.regime || 'New',
+                        parseFloat(income) || existingClient.income || 0,
+                        existingClient.id
+                    );
+                    return sendSuccess(res, {
+                        id: existingClient.id,
+                        business_owner_id: businessOwnerId || existingClient.business_owner_id,
+                        ca_user_id: req.user.id,
+                        name: resolvedName,
+                        email: cleanEmail,
+                        status: status || existingClient.status || 'Active',
+                        regime: regime || existingClient.regime || 'New',
+                        income: parseFloat(income) || existingClient.income || 0,
+                        pendingFilings: existingClient.pending_filings || 0
+                    }, 'Client record synced with registered Business Owner');
+                }
+            }
+
             const result = await db.prepare(`
                 INSERT INTO ca_clients (ca_user_id, business_owner_id, name, email, status, regime, income, pending_filings)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(req.user.id, businessOwnerId, name, cleanEmail || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
+            `).run(req.user.id, businessOwnerId, resolvedName, cleanEmail || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
             
             const newClient = {
                 id: result.lastInsertRowid,
                 business_owner_id: businessOwnerId,
                 ca_user_id: req.user.id,
-                name,
+                name: resolvedName,
                 email: cleanEmail || '',
                 status: status || 'Active',
                 regime: regime || 'New',
@@ -1959,7 +2068,7 @@ const caController = {
     getClientDocuments: async (req, res) => {
         const { id } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(id, req.user.id);
+            const client = await resolveClientForCa(db, id, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found', 404);
             }
@@ -2222,7 +2331,7 @@ const caController = {
     getClientGstCredentials: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2385,6 +2494,7 @@ const caController = {
         }
         try {
             const userId = req.user.id;
+            const userEmail = req.user.email || '';
             const encryptedPassword = encrypt(finalPass);
             const status = share ? 'Shared' : 'Not Shared';
             const sharedAt = share ? new Date().toISOString() : null;
@@ -2392,12 +2502,28 @@ const caController = {
             let connectedAdvisorId = null;
             if (share) {
                 const acceptedInvite = await db.prepare(`
-                    SELECT receiver_id, sender_id FROM ca_invitations 
-                    WHERE (sender_id = ? OR receiver_id = ?) AND status = 'Accepted' 
+                    SELECT receiver_id, sender_id, receiver_email, sender_email FROM ca_invitations 
+                    WHERE (sender_id = ? OR receiver_id = ? OR (? != '' AND LOWER(sender_email) = LOWER(?))) AND status = 'Accepted' 
                     ORDER BY updated_at DESC LIMIT 1
-                `).get(userId, userId);
+                `).get(userId, userId, userEmail, userEmail);
                 if (acceptedInvite) {
-                    connectedAdvisorId = acceptedInvite.sender_id === userId ? acceptedInvite.receiver_id : acceptedInvite.sender_id;
+                    if (acceptedInvite.sender_id === userId || (userEmail && acceptedInvite.sender_email?.toLowerCase() === userEmail.toLowerCase())) {
+                        connectedAdvisorId = acceptedInvite.receiver_id;
+                        if (!connectedAdvisorId && acceptedInvite.receiver_email) {
+                            const caUser = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(acceptedInvite.receiver_email);
+                            if (caUser) connectedAdvisorId = caUser.id;
+                        }
+                    } else {
+                        connectedAdvisorId = acceptedInvite.sender_id;
+                    }
+                }
+                if (!connectedAdvisorId) {
+                    const clientRow = await db.prepare(`
+                        SELECT ca_user_id FROM ca_clients
+                        WHERE business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))
+                        ORDER BY id DESC LIMIT 1
+                    `).get(userId, userEmail, userEmail);
+                    if (clientRow) connectedAdvisorId = clientRow.ca_user_id;
                 }
             }
 
@@ -2406,9 +2532,9 @@ const caController = {
                 if (existing) {
                     await db.prepare(`
                         UPDATE portal_credentials 
-                        SET username = ?, encrypted_password = ?, connected_ca_id = ?, shared_status = ?, shared_date = ?, revoked_date = NULL, updated_at = ?
+                        SET username = ?, encrypted_password = ?, connected_ca_id = COALESCE(?, connected_ca_id), shared_status = ?, shared_date = ?, revoked_date = NULL, updated_at = ?
                         WHERE business_owner_id = ? AND portal_type = ?
-                    `).run(finalUser, encryptedPassword, connectedAdvisorId || existing.connected_ca_id, status, sharedAt, sharedAt, userId, portalType);
+                    `).run(finalUser, encryptedPassword, connectedAdvisorId, status, sharedAt, sharedAt, userId, portalType);
                 } else {
                     await db.prepare(`
                         INSERT INTO portal_credentials (business_owner_id, connected_ca_id, portal_type, username, encrypted_password, shared_status, shared_date, created_at, updated_at)
@@ -2419,13 +2545,26 @@ const caController = {
 
             if (portalType === 'gst') {
                 await db.prepare(
-                    "UPDATE users SET gst_username = ?, gst_password = ?, gst_share_status = ?, gst_shared_at = ?, gst_connected_advisor_id = ? WHERE id = ?"
+                    "UPDATE users SET gst_username = ?, gst_password = ?, gst_share_status = ?, gst_shared_at = ?, gst_connected_advisor_id = COALESCE(?, gst_connected_advisor_id) WHERE id = ?"
                 ).run(finalUser, encryptedPassword, status, sharedAt, connectedAdvisorId, userId);
+            } else if (share) {
+                await db.prepare(
+                    "UPDATE users SET gst_share_status = 'Shared', gst_shared_at = COALESCE(gst_shared_at, ?), gst_connected_advisor_id = COALESCE(?, gst_connected_advisor_id) WHERE id = ?"
+                ).run(sharedAt, connectedAdvisorId, userId);
+            }
 
+            if (share) {
                 if (connectedAdvisorId) {
-                    await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ? AND ca_user_id = ?").run(status, userId, connectedAdvisorId);
+                    await db.prepare("UPDATE ca_clients SET gst_share_status = 'Shared', business_owner_id = COALESCE(business_owner_id, ?) WHERE (business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))) AND ca_user_id = ?").run(userId, userId, userEmail, userEmail, connectedAdvisorId);
+                    try {
+                        const senderLabel = req.user.username || userEmail || 'Business Client';
+                        await db.prepare(`
+                            INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                            VALUES (?, ?, ?, 'Portal Credentials Shared', ?, 'Info', 0, ?)
+                        `).run(userId, connectedAdvisorId, connectedAdvisorId, `${senderLabel} shared ${portalType.toUpperCase()} portal credentials.`, sharedAt);
+                    } catch(e) {}
                 } else {
-                    await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ?").run(status, userId);
+                    await db.prepare("UPDATE ca_clients SET gst_share_status = 'Shared', business_owner_id = COALESCE(business_owner_id, ?) WHERE business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))").run(userId, userId, userEmail, userEmail);
                 }
             }
 
@@ -2437,10 +2576,27 @@ const caController = {
     },
     revokeOwnerGstCredentials: async (req, res) => {
         try {
+            const portalType = (req.query?.portalType || req.body?.portalType || '').trim();
+            const now = new Date().toISOString();
+
+            if (portalType) {
+                try {
+                    await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ?, updated_at = ? WHERE business_owner_id = ? AND portal_type = ?").run(now, now, req.user.id, portalType);
+                } catch(e) {}
+                if (portalType === 'gst') {
+                    await db.prepare("UPDATE users SET gst_username = NULL, gst_password = NULL WHERE id = ?").run(req.user.id);
+                }
+                const remainingShared = await db.prepare("SELECT COUNT(*) as cnt FROM portal_credentials WHERE business_owner_id = ? AND shared_status = 'Shared'").get(req.user.id);
+                const newOverallStatus = (remainingShared?.cnt || 0) > 0 ? 'Shared' : 'Revoked';
+                await db.prepare("UPDATE users SET gst_share_status = ? WHERE id = ?").run(newOverallStatus, req.user.id);
+                await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ?").run(newOverallStatus, req.user.id);
+                return sendSuccess(res, { revoked: true, portalType, gstShareStatus: newOverallStatus }, `${portalType.toUpperCase()} credentials sharing revoked successfully`);
+            }
+
             await db.prepare("UPDATE users SET gst_username = NULL, gst_password = NULL, gst_share_status = 'Revoked', gst_shared_at = NULL, gst_connected_advisor_id = NULL WHERE id = ?").run(req.user.id);
             await db.prepare("UPDATE ca_clients SET gst_share_status = 'Revoked' WHERE business_owner_id = ?").run(req.user.id);
             try {
-                await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ? WHERE business_owner_id = ?").run(new Date().toISOString(), req.user.id);
+                await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ?, updated_at = ? WHERE business_owner_id = ?").run(now, now, req.user.id);
             } catch(e) {}
 
             return sendSuccess(res, { revoked: true, gstShareStatus: 'Revoked' }, 'Credentials sharing revoked successfully');
@@ -2452,7 +2608,7 @@ const caController = {
     getClientGstStatus: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2502,24 +2658,35 @@ const caController = {
     requestClientGstCredentials: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            // Authorization: verify the logged-in user owns this ca_clients record
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
 
-            await db.prepare("UPDATE ca_clients SET gst_share_status = 'Requested' WHERE id = ?").run(clientId);
-
-            if (client.business_owner_id) {
-                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE id = ?").run(client.business_owner_id);
-            } else if (client.email) {
-                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE LOWER(email) = LOWER(?)").run(client.email);
+            if (client.id) {
+                await db.prepare("UPDATE ca_clients SET gst_share_status = 'Requested' WHERE id = ?").run(client.id);
             }
 
-            return sendSuccess(res, { requested: true, gstShareStatus: 'Requested' }, 'GST Portal credentials requested successfully');
+            let ownerId = client.business_owner_id;
+            if (!ownerId && client.email) {
+                const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(client.email);
+                if (owner) ownerId = owner.id;
+            }
+            if (ownerId) {
+                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE id = ?").run(ownerId);
+                try {
+                    const now = new Date().toISOString();
+                    await db.prepare(`
+                        INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                        VALUES (?, ?, ?, 'Portal Credentials Requested', ?, 'Info', 0, ?)
+                    `).run(req.user.id, ownerId, ownerId, `Your FIN-PRO Advisor (${req.user.email || 'CA'}) requested access to your Government & Compliance Portal credentials.`, now);
+                } catch(e) {}
+            }
+
+            return sendSuccess(res, { requested: true, gstShareStatus: 'Requested' }, 'Portal credentials requested successfully');
         } catch (error) {
             console.error('[CA requestClientGstCredentials Error]', error);
-            return sendError(res, 'Failed to request GST credentials', 500);
+            return sendError(res, 'Failed to request portal credentials', 500);
         }
     },
     logGstClientAction: async (req, res) => {
@@ -2529,8 +2696,7 @@ const caController = {
             return sendError(res, 'Action is required', 400);
         }
         try {
-            // Authorization: verify the logged-in user owns this ca_clients record
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2544,7 +2710,7 @@ const caController = {
             await db.prepare(`
                 INSERT INTO ca_gst_access_logs (ca_user_id, client_id, ca_name, client_name, accessed_at, ip_address, action)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(req.user.id, clientId, caName, clientName, now, ipAddress, action);
+            `).run(req.user.id, client.id || 0, caName, clientName, now, ipAddress, action);
 
             return sendSuccess(res, { logged: true, action }, 'Action logged successfully');
         } catch (error) {

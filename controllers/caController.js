@@ -123,6 +123,12 @@ const initTableAndColumns = async () => {
         try { await db.prepare("ALTER TABLE ca_tasks ADD COLUMN phase TEXT").run(); } catch(e) {}
         try { await db.prepare("ALTER TABLE ca_document_versions ADD COLUMN phase TEXT").run(); } catch(e) {}
         try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN phase TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN client_email TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN business_owner_id INTEGER").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN client_id INTEGER").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN advisor_email TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN created_at TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN updated_at TEXT").run(); } catch(e) {}
 
         await db.prepare(`
             CREATE TABLE IF NOT EXISTS ca_gst_access_logs (
@@ -212,9 +218,11 @@ const initTableAndColumns = async () => {
                 file_name TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 uploaded_by INTEGER NOT NULL,
-                uploaded_at TEXT NOT NULL
+                uploaded_at TEXT NOT NULL,
+                phase TEXT
             )
         `).run();
+        try { await db.prepare("ALTER TABLE ca_document_versions ADD COLUMN phase TEXT").run(); } catch(e) {}
 
         await db.prepare(`
             CREATE TABLE IF NOT EXISTS ca_tds_history (
@@ -942,16 +950,23 @@ const caController = {
         if (!name) return sendError(res, 'Client name is required', 400);
         try {
             const pending_filings = status === 'Active' ? 0 : 1;
+            const cleanEmail = email ? email.trim().toLowerCase() : '';
+            let businessOwnerId = null;
+            if (cleanEmail) {
+                const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = ?").get(cleanEmail);
+                if (owner) businessOwnerId = owner.id;
+            }
             const result = await db.prepare(`
-                INSERT INTO ca_clients (ca_user_id, name, email, status, regime, income, pending_filings)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(req.user.id, name, email || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
+                INSERT INTO ca_clients (ca_user_id, business_owner_id, name, email, status, regime, income, pending_filings)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(req.user.id, businessOwnerId, name, cleanEmail || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
             
             const newClient = {
                 id: result.lastInsertRowid,
+                business_owner_id: businessOwnerId,
                 ca_user_id: req.user.id,
                 name,
-                email,
+                email: cleanEmail || '',
                 status: status || 'Active',
                 regime: regime || 'New',
                 income: parseFloat(income) || 0,
@@ -967,17 +982,31 @@ const caController = {
     getRequests: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
-            const list = await db.prepare("SELECT * FROM ca_client_requests WHERE ca_user_id = ? ORDER BY id DESC").all(req.user.id);
+            const email = (req.user.email || '').trim();
+            const list = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE ca_user_id = ?
+                   OR business_owner_id = ?
+                   OR (? != '' AND (LOWER(client_email) = LOWER(?) OR LOWER(client_name) = LOWER(?)))
+                ORDER BY id DESC
+            `).all(req.user.id, req.user.id, email, email, email);
             const mapped = list.map(item => ({
                 id: item.id,
+                caUserId: item.ca_user_id,
+                advisorEmail: item.advisor_email,
+                clientId: item.client_id,
+                businessOwnerId: item.business_owner_id,
                 clientName: item.client_name,
+                clientEmail: item.client_email,
                 title: item.title,
                 description: item.description,
                 status: item.status,
                 dueDate: item.due_date,
                 priority: item.priority,
                 docType: item.doc_type,
-                attachedFile: item.attached_file
+                attachedFile: item.attached_file,
+                createdAt: item.created_at,
+                updatedAt: item.updated_at
             }));
             return sendSuccess(res, mapped, 'Practice requests retrieved');
         } catch (error) {
@@ -986,25 +1015,118 @@ const caController = {
         }
     },
     addRequest: async (req, res) => {
-        const { clientName, title, description, dueDate, priority, docType } = req.body;
+        const { clientName, clientEmail, businessOwnerEmail, clientId, title, description, dueDate, priority, docType } = req.body;
         if (!title) return sendError(res, 'Request title is required', 400);
         try {
             const defaultDate = dueDate || new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().split('T')[0];
+            const now = new Date().toISOString();
+
+            let resolvedEmail = (clientEmail || businessOwnerEmail || '').trim().toLowerCase() || null;
+            let resolvedClientName = (clientName || '').trim();
+            let resolvedClientId = clientId || null;
+            let businessOwnerId = null;
+
+            // 1. Resolve directly from users table if client email provided
+            if (resolvedEmail) {
+                const owner = await db.prepare("SELECT id, username, business_name, email FROM users WHERE LOWER(email) = LOWER(?)").get(resolvedEmail);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    if (!resolvedClientName) resolvedClientName = owner.business_name || owner.username || resolvedEmail;
+                }
+            }
+
+            // 2. Match against CA's practice clients
+            if (!businessOwnerId || !resolvedEmail || !resolvedClientId) {
+                const lookupKey = resolvedEmail || resolvedClientName;
+                const clientRow = resolvedClientId
+                    ? await db.prepare("SELECT * FROM ca_clients WHERE ca_user_id = ? AND id = ?").get(req.user.id, resolvedClientId)
+                    : (lookupKey ? await db.prepare("SELECT * FROM ca_clients WHERE ca_user_id = ? AND (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?))").get(req.user.id, lookupKey, lookupKey) : null);
+                if (clientRow) {
+                    resolvedClientId = clientRow.id;
+                    if (!resolvedEmail && clientRow.email) resolvedEmail = clientRow.email.toLowerCase();
+                    if (!resolvedClientName && clientRow.name) resolvedClientName = clientRow.name;
+                    if (!businessOwnerId && clientRow.business_owner_id) businessOwnerId = clientRow.business_owner_id;
+                    if (!businessOwnerId && resolvedEmail) {
+                        const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(resolvedEmail);
+                        if (owner) businessOwnerId = owner.id;
+                    }
+                }
+            }
+
+            // 3. Match against CA invitations (connected or pending business clients)
+            const advisor = await db.prepare("SELECT email FROM users WHERE id = ?").get(req.user.id);
+            const advisorEmail = req.user.email || advisor?.email || '';
+            if (!businessOwnerId || !resolvedEmail) {
+                const lookupKey = resolvedEmail || resolvedClientName;
+                if (lookupKey) {
+                    const invRow = await db.prepare(`
+                        SELECT * FROM ca_invitations
+                        WHERE (receiver_id = ? OR LOWER(receiver_email) = LOWER(?))
+                          AND (LOWER(sender_email) = LOWER(?) OR LOWER(sender_name) = LOWER(?))
+                        ORDER BY id DESC LIMIT 1
+                    `).get(req.user.id, advisorEmail, lookupKey, lookupKey);
+                    if (invRow) {
+                        businessOwnerId = businessOwnerId || invRow.sender_id;
+                        if (!resolvedEmail && invRow.sender_email) resolvedEmail = invRow.sender_email.toLowerCase();
+                        if (!resolvedClientName && invRow.sender_name) resolvedClientName = invRow.sender_name;
+                    }
+                }
+            }
+
+            // 4. Final fallback against users table by username / business_name / email
+            if (!businessOwnerId && resolvedClientName) {
+                const owner = await db.prepare(`
+                    SELECT id, email, username, business_name FROM users
+                    WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?) OR LOWER(business_name) = LOWER(?)
+                `).get(resolvedClientName, resolvedClientName, resolvedClientName);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    if (!resolvedEmail && owner.email) resolvedEmail = owner.email.toLowerCase();
+                }
+            }
+
+            const finalClientName = resolvedClientName || resolvedEmail || 'General Client';
             const result = await db.prepare(`
-                INSERT INTO ca_client_requests (ca_user_id, client_name, title, description, status, due_date, priority, doc_type, attached_file)
-                VALUES (?, ?, ?, ?, 'Awaiting Client', ?, ?, ?, null)
-            `).run(req.user.id, clientName || 'General Client', title, description || '', defaultDate, priority || 'Medium', docType || 'Form 16');
-            
+                INSERT INTO ca_client_requests (
+                    ca_user_id, advisor_email, client_id, business_owner_id,
+                    client_name, client_email, title, description, status,
+                    due_date, priority, doc_type, attached_file, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Awaiting Client', ?, ?, ?, null, ?, ?)
+            `).run(
+                req.user.id, advisorEmail, resolvedClientId, businessOwnerId,
+                finalClientName, resolvedEmail, title.trim(), description || '',
+                defaultDate, priority || 'Medium', docType || 'Form 16', now, now
+            );
+
+            const requestId = result.lastInsertRowid;
+
+            // Notify intended business owner when resolved
+            if (businessOwnerId && businessOwnerId !== req.user.id) {
+                const messageText = `Your FIN-PRO Advisor (${advisorEmail || 'CA'}) has requested a document: "${title.trim()}". Due by ${defaultDate}.`;
+                await db.prepare(`
+                    INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                    VALUES (?, ?, ?, 'Document Requested', ?, 'Document Request', 0, ?)
+                `).run(req.user.id, businessOwnerId, businessOwnerId, messageText, now);
+            }
+
             const newRequest = {
-                id: result.lastInsertRowid,
-                clientName: clientName || 'General Client',
-                title,
+                id: requestId,
+                caUserId: req.user.id,
+                advisorEmail,
+                clientId: resolvedClientId,
+                businessOwnerId,
+                clientName: finalClientName,
+                clientEmail: resolvedEmail,
+                title: title.trim(),
                 description: description || '',
                 status: 'Awaiting Client',
                 dueDate: defaultDate,
                 priority: priority || 'Medium',
                 docType: docType || 'Form 16',
-                attachedFile: null
+                attachedFile: null,
+                createdAt: now,
+                updatedAt: now
             };
             return sendSuccess(res, newRequest, 'Request issued successfully');
         } catch (error) {
@@ -1014,20 +1136,26 @@ const caController = {
     },
     uploadRequestDoc: async (req, res) => {
         const { id } = req.params;
+        const { fileName } = req.body || {};
         try {
-            const requestRecord = await db.prepare("SELECT * FROM ca_client_requests WHERE id = ? AND ca_user_id = ?").get(id, req.user.id);
+            const email = (req.user.email || '').trim();
+            const requestRecord = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE id = ?
+                  AND (ca_user_id = ? OR business_owner_id = ? OR (? != '' AND (LOWER(client_email) = LOWER(?) OR LOWER(client_name) = LOWER(?))))
+            `).get(id, req.user.id, req.user.id, email, email, email);
             if (!requestRecord) return sendError(res, 'Request not found', 404);
 
             const docTypeNormalized = (requestRecord.doc_type || 'doc').toLowerCase().replace(/\s+/g, '_');
-            const attachedFile = `simulated_upload_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = fileName || `uploaded_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
             const docId = `request_${id}`;
             const now = new Date().toISOString();
 
             await db.prepare(`
                 UPDATE ca_client_requests 
-                SET status = 'Under Review', attached_file = ? 
+                SET status = 'Completed', attached_file = ?, updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, id);
+            `).run(attachedFile, now, id);
 
             // Record version
             const latestVersion = await db.prepare("SELECT MAX(version_number) as v FROM ca_document_versions WHERE document_id = ?").get(docId);
@@ -1044,15 +1172,18 @@ const caController = {
             await db.prepare("DELETE FROM ca_document_reviews WHERE document_id = ?").run(docId);
 
             if (requestRecord.ca_user_id) {
-                const senderName = requestRecord.client_name || 'Client';
-                const messageText = `Client ${senderName} has uploaded ${nextVersion > 1 ? 'a revised' : 'a'} document for request: "${requestRecord.title}".`;
-                await db.prepare(`
-                    INSERT INTO notifications (user_id, title, message, type, is_read, created_at)
-                    VALUES (?, ?, ?, 'Info', 0, ?)
-                `).run(requestRecord.ca_user_id, 'Document Uploaded', messageText, now);
+                const targetNotifyId = requestRecord.ca_user_id === req.user.id ? requestRecord.business_owner_id : requestRecord.ca_user_id;
+                if (targetNotifyId) {
+                    const senderName = req.user.username || requestRecord.client_name || 'Client';
+                    const messageText = `${senderName} uploaded ${nextVersion > 1 ? 'a revised' : 'a'} document for request: "${requestRecord.title}" and marked it Completed.`;
+                    await db.prepare(`
+                        INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                        VALUES (?, ?, ?, 'Document Uploaded', ?, 'Info', 0, ?)
+                    `).run(req.user.id, targetNotifyId, targetNotifyId, messageText, now);
+                }
             }
 
-            return sendSuccess(res, { id: parseInt(id), status: 'Under Review', attachedFile, version: nextVersion }, 'Document uploaded successfully');
+            return sendSuccess(res, { id: parseInt(id), status: 'Completed', attachedFile, version: nextVersion }, 'Document uploaded successfully');
         } catch (error) {
             console.error('[CA uploadRequestDoc Error]', error);
             return sendError(res, 'Failed to upload document', 500);
@@ -1298,17 +1429,17 @@ const caController = {
     },
     uploadTaskDoc: async (req, res) => {
         const { id } = req.params;
-        const { phase } = req.body;
+        const { phase, fileName } = req.body || {};
         try {
-            const attachedFile = `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = fileName || `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
             const docId = `task_${id}`;
             const now = new Date().toISOString();
 
             await db.prepare(`
                 UPDATE ca_tasks 
-                SET attached_file = ?, status = 'Completed', phase = ?
+                SET attached_file = ?, status = 'Completed', phase = COALESCE(?, phase), updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, phase || null, id);
+            `).run(attachedFile, phase || null, now, id);
 
             // Fetch the updated task to notify the CA
             const task = await db.prepare("SELECT * FROM ca_tasks WHERE id = ?").get(id);
@@ -1364,7 +1495,7 @@ const caController = {
                 const now = new Date().toISOString();
                 const result = await db.prepare(`
                     INSERT INTO ca_tasks (ca_user_id, client_id, business_owner_id, client_name, title, status, priority, due_date, phase, created_at)
-                    VALUES (?, ?, ?, ?, ?, 'Uploaded', 'Medium', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 'Completed', 'Medium', ?, ?, ?)
                 `).run(req.user.id, clientId, client.business_owner_id, client.name, title, now.split('T')[0], phase, now);
                 task = { id: result.lastInsertRowid, title };
             }
@@ -1377,9 +1508,9 @@ const caController = {
 
             await db.prepare(`
                 UPDATE ca_tasks
-                SET attached_file = ?, status = 'Uploaded'
+                SET attached_file = ?, status = 'Completed', updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, task.id);
+            `).run(attachedFile, now, task.id);
 
             const latestVersion = await db.prepare("SELECT MAX(version_number) as v FROM ca_document_versions WHERE document_id = ?").get(docId);
             const nextVersion = (latestVersion?.v || 0) + 1;

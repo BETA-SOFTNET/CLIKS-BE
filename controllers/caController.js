@@ -1,6 +1,8 @@
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const storageController = require('./storageController');
 
 const ENCRYPTION_KEY = crypto.createHash('sha256').update(process.env.GST_ENCRYPTION_KEY || 'cliks_gst_secret_key').digest();
@@ -61,6 +63,94 @@ async function resolveClientForCa(db, clientIdParam, caUserId) {
     const direct = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(numericId, caUserId);
     if (direct) return direct;
     return await db.prepare("SELECT * FROM ca_clients WHERE business_owner_id = ? AND ca_user_id = ? ORDER BY id DESC LIMIT 1").get(numericId, caUserId);
+}
+
+function buildMinimalPdfBuffer(lines = []) {
+    const cleanLines = lines
+        .filter(Boolean)
+        .map(l => String(l).replace(/[()\\]/g, ' ').replace(/[^\x20-\x7E]/g, ' ').slice(0, 80));
+    const textOps = cleanLines.map((line, idx) => `${idx === 0 ? '' : '0 -18 Td '}(${line}) Tj`).join('\n');
+    const streamContent = `BT\n/F1 12 Tf\n50 750 Td\n${textOps || '(Cliks Business Document) Tj'}\nET`;
+    const objects = [
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+        `4 0 obj << /Length ${Buffer.byteLength(streamContent, 'utf8')} >> stream\n${streamContent}\nendstream endobj`,
+        '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj'
+    ];
+    let body = '%PDF-1.4\n';
+    const offsets = [0];
+    for (const obj of objects) {
+        offsets.push(Buffer.byteLength(body, 'utf8'));
+        body += `${obj}\n`;
+    }
+    const xrefPos = Buffer.byteLength(body, 'utf8');
+    body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i < offsets.length; i++) {
+        body += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    body += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+    return Buffer.from(body, 'utf8');
+}
+
+function persistCaUploadFile(fileName, fileDataUrl, fallbackMeta = []) {
+    const uploadsDir = path.join(__dirname, '..', 'uploads');
+    if (!fs.existsSync(uploadsDir)) {
+        fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+    const safeName = path.basename(fileName || `document_${Date.now()}.pdf`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const targetPath = path.join(uploadsDir, safeName);
+
+    if (fileDataUrl && typeof fileDataUrl === 'string') {
+        const commaIdx = fileDataUrl.indexOf(',');
+        const base64Str = commaIdx !== -1 ? fileDataUrl.slice(commaIdx + 1) : fileDataUrl;
+        const buf = Buffer.from(base64Str, 'base64');
+        fs.writeFileSync(targetPath, buf);
+        return safeName;
+    }
+
+    if (!fs.existsSync(targetPath) && safeName.toLowerCase().endsWith('.pdf')) {
+        const pdfBuf = buildMinimalPdfBuffer([
+            'Cliks Business FIN-PRO Compliance Document',
+            `File: ${safeName}`,
+            ...fallbackMeta
+        ]);
+        fs.writeFileSync(targetPath, pdfBuf);
+    }
+    return safeName;
+}
+
+async function getTeamAccessForUser(db, user) {
+    if (!user) return { canManageTeam: false, role: 'Guest', isMainAuditor: false, mainAuditorEmail: null };
+    const email = (user.email || '').trim().toLowerCase();
+    if (!email) return { canManageTeam: true, role: 'Main Auditor', isMainAuditor: true, mainAuditorEmail: null };
+
+    const subordinate = await db.prepare(`
+        SELECT m.*, u.email as owner_email
+        FROM ca_team_members m
+        LEFT JOIN users u ON u.id = m.ca_user_id
+        WHERE LOWER(m.email) = LOWER(?)
+          AND m.ca_user_id != ?
+          AND m.status = 'Active'
+          AND LOWER(COALESCE(m.role, '')) != 'main auditor'
+        ORDER BY m.id DESC LIMIT 1
+    `).get(email, user.id);
+
+    if (subordinate) {
+        return {
+            canManageTeam: false,
+            role: subordinate.role || 'Senior Tax Consultant',
+            isMainAuditor: false,
+            mainAuditorEmail: subordinate.owner_email || null
+        };
+    }
+
+    return {
+        canManageTeam: true,
+        role: 'Main Auditor',
+        isMainAuditor: true,
+        mainAuditorEmail: user.email || null
+    };
 }
 
 const initTableAndColumns = async () => {
@@ -1245,7 +1335,7 @@ const caController = {
     },
     uploadRequestDoc: async (req, res) => {
         const { id } = req.params;
-        const { fileName } = req.body || {};
+        const { fileName, fileDataUrl } = req.body || {};
         try {
             const email = (req.user.email || '').trim();
             const requestRecord = await db.prepare(`
@@ -1256,7 +1346,12 @@ const caController = {
             if (!requestRecord) return sendError(res, 'Request not found', 404);
 
             const docTypeNormalized = (requestRecord.doc_type || 'doc').toLowerCase().replace(/\s+/g, '_');
-            const attachedFile = fileName || `uploaded_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
+            const rawName = fileName || `uploaded_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Request: ${requestRecord.title || ''}`,
+                `Client: ${requestRecord.client_name || requestRecord.client_email || ''}`,
+                `Uploaded By: ${req.user.username || email || 'User'}`
+            ]);
             const docId = `request_${id}`;
             const now = new Date().toISOString();
 
@@ -1538,9 +1633,15 @@ const caController = {
     },
     uploadTaskDoc: async (req, res) => {
         const { id } = req.params;
-        const { phase, fileName } = req.body || {};
+        const { phase, fileName, fileDataUrl } = req.body || {};
         try {
-            const attachedFile = fileName || `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const existingTask = await db.prepare("SELECT * FROM ca_tasks WHERE id = ?").get(id);
+            const rawName = fileName || `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Task: ${existingTask?.title || ''}`,
+                `Client: ${existingTask?.client_name || existingTask?.client_email || ''}`,
+                `Uploaded By: ${req.user.username || req.user.email || 'User'}`
+            ]);
             const docId = `task_${id}`;
             const now = new Date().toISOString();
 
@@ -1610,8 +1711,12 @@ const caController = {
             }
 
             // Use provided filename if available, otherwise generate one
-            const { fileName } = req.body;
-            const attachedFile = fileName || `uploaded_phase_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const { fileName, fileDataUrl } = req.body;
+            const rawName = fileName || `uploaded_phase_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Phase: ${phase}`,
+                `Client: ${client.name || client.email || ''}`
+            ]);
             const docId = `task_${task.id}`;
             const now = new Date().toISOString();
 
@@ -1861,6 +1966,15 @@ const caController = {
             return sendError(res, 'Failed to delete file', 500);
         }
     },
+    getTeamPermissions: async (req, res) => {
+        try {
+            const access = await getTeamAccessForUser(db, req.user);
+            return sendSuccess(res, access, 'Team permissions retrieved');
+        } catch (error) {
+            console.error('[CA getTeamPermissions Error]', error);
+            return sendError(res, 'Failed to fetch team permissions', 500);
+        }
+    },
     getTeamMembers: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
@@ -1874,6 +1988,10 @@ const caController = {
     removeTeamMember: async (req, res) => {
         const { id } = req.params;
         try {
+            const access = await getTeamAccessForUser(db, req.user);
+            if (!access.canManageTeam) {
+                return sendError(res, 'Only the Main Auditor can remove team members.', 403);
+            }
             await db.prepare("DELETE FROM ca_team_members WHERE id = ? AND ca_user_id = ?").run(id, req.user.id);
             return sendSuccess(res, { id: parseInt(id) }, 'Team member removed successfully');
         } catch (error) {
@@ -1902,6 +2020,10 @@ const caController = {
         }
         
         try {
+            const access = await getTeamAccessForUser(db, req.user);
+            if (!access.canManageTeam) {
+                return sendError(res, 'Only the Main Auditor can invite or add new team members.', 403);
+            }
             await ensureSeededPracticeData(req.user.id);
             
             // Check if already a member
@@ -1980,13 +2102,13 @@ const caController = {
             const senderName = (senderUser && (senderUser.business_name || senderUser.username)) || incomingReq.name;
             const senderEmail = (senderUser && senderUser.email) || incomingReq.email;
             
-            // 1. Add Sender A as team member in B's team
+            // 1. Add Sender A as Main Auditor in B's team view (so B sees A as Main Auditor, not peer/subordinate)
             const result = await db.prepare(`
                 INSERT INTO ca_team_members (ca_user_id, name, email, role, status)
-                VALUES (?, ?, ?, ?, 'Active')
-            `).run(receiverUser.id, senderName, senderEmail, incomingReq.role);
+                VALUES (?, ?, ?, 'Main Auditor', 'Active')
+            `).run(receiverUser.id, senderName, senderEmail);
             
-            // 2. Add Receiver B as team member in A's team (if Sender A exists)
+            // 2. Add Receiver B as team member in A's team (with requested designation, e.g. Senior Tax Consultant)
             if (senderUser) {
                 const receiverName = receiverUser.business_name || receiverUser.username || receiverUser.email.split('@')[0];
                 await db.prepare(`
@@ -2079,60 +2201,69 @@ const caController = {
 
             if (clientUser) {
                 // 1. Fetch expenses/claims proof documents
-                const expenses = await db.prepare("SELECT * FROM expenses WHERE user_id = ? AND is_claim = 'true'").all(clientUser.id);
-                expenses.forEach(exp => {
-                    let files = [];
-                    if (exp.proof_files) {
-                        try {
-                            files = JSON.parse(exp.proof_files);
-                        } catch (e) {}
-                    }
-                    if (!Array.isArray(files) || files.length === 0) {
-                        if (exp.proof_file_path) {
-                            files = [{
-                                path: exp.proof_file_path,
-                                name: exp.proof_file_name || 'Receipt',
-                                type: exp.proof_file_type || 'Image',
-                                timestamp: exp.proof_timestamp || exp.created_at
-                            }];
+                try {
+                    const expenses = await db.prepare("SELECT * FROM expenses WHERE user_id = ? AND is_claim = 'true'").all(clientUser.id);
+                    expenses.forEach(exp => {
+                        let files = [];
+                        if (exp.proof_files) {
+                            try {
+                                files = JSON.parse(exp.proof_files);
+                            } catch (e) {}
                         }
-                    }
-                    files.forEach((file, fIdx) => {
-                        const fileExt = (file.name || '').split('.').pop().toLowerCase();
-                        const isPdf = fileExt === 'pdf' || (file.type || '').toLowerCase().includes('pdf');
-                        allDocs.push({
-                            id: `claim_${exp.id}_${fIdx}`,
-                            source_table: 'expenses',
-                            source_id: exp.id,
-                            name: file.name || exp.proof_file_name || 'Receipt',
-                            path: file.path || exp.proof_file_path,
-                            type: isPdf ? 'PDF' : 'Image',
-                            uploaded_by: exp.employee_name || client.name,
-                            uploaded_at: file.timestamp || exp.proof_timestamp || exp.created_at || exp.date || '',
-                            task_name: `Expense Claim: ${exp.travel_expense || 'Reimbursement'}`
+                        if (!Array.isArray(files) || files.length === 0) {
+                            if (exp.proof_file_path) {
+                                files = [{
+                                    path: exp.proof_file_path,
+                                    name: exp.proof_file_name || 'Receipt',
+                                    type: exp.proof_file_type || 'Image',
+                                    timestamp: exp.proof_timestamp || exp.created_at
+                                }];
+                            }
+                        }
+                        files.forEach((file, fIdx) => {
+                            const fileExt = (file.name || '').split('.').pop().toLowerCase();
+                            const isPdf = fileExt === 'pdf' || (file.type || '').toLowerCase().includes('pdf');
+                            allDocs.push({
+                                id: `claim_${exp.id}_${fIdx}`,
+                                source_table: 'expenses',
+                                source_id: exp.id,
+                                name: file.name || exp.proof_file_name || 'Receipt',
+                                path: file.path || exp.proof_file_path,
+                                type: isPdf ? 'PDF' : 'Image',
+                                uploaded_by: exp.employee_name || client.name,
+                                uploaded_at: file.timestamp || exp.proof_timestamp || exp.created_at || exp.date || '',
+                                task_name: `Expense Claim: ${exp.travel_expense || 'Reimbursement'}`
+                            });
                         });
                     });
-                });
+                } catch (e) {}
 
                 // 2. Fetch GST Invoices LUT documents
-                const gstInvoices = await db.prepare("SELECT * FROM gst_invoices WHERE user_id = ? AND lut_document_path IS NOT NULL").all(clientUser.id);
-                gstInvoices.forEach(inv => {
-                    allDocs.push({
-                        id: `gst_${inv.id}`,
-                        source_table: 'gst_invoices',
-                        source_id: inv.id,
-                        name: inv.lut_file_name || 'LUT Document',
-                        path: inv.lut_document_path,
-                        type: 'PDF',
-                        uploaded_by: inv.lut_uploaded_by || client.name,
-                        uploaded_at: inv.lut_uploaded_at || inv.created_at || inv.invoice_date || '',
-                        task_name: `GST Invoice: ${inv.invoice_number} (Export Under LUT)`
+                try {
+                    const gstInvoices = await db.prepare("SELECT * FROM gst_invoices WHERE user_id = ? AND lut_document_path IS NOT NULL").all(clientUser.id);
+                    gstInvoices.forEach(inv => {
+                        allDocs.push({
+                            id: `gst_${inv.id}`,
+                            source_table: 'gst_invoices',
+                            source_id: inv.id,
+                            name: inv.lut_file_name || 'LUT Document',
+                            path: inv.lut_document_path,
+                            type: 'PDF',
+                            uploaded_by: inv.lut_uploaded_by || client.name,
+                            uploaded_at: inv.lut_uploaded_at || inv.created_at || inv.invoice_date || '',
+                            task_name: `GST Invoice: ${inv.invoice_number} (Export Under LUT)`
+                        });
                     });
-                });
+                } catch (e) {}
             }
 
             // 3. Fetch Client Requests with attached files
-            const clientRequests = await db.prepare("SELECT * FROM ca_client_requests WHERE ca_user_id = ? AND (LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?)) AND attached_file IS NOT NULL").all(req.user.id, client.name, client.email || '');
+            const clientRequests = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE ca_user_id = ?
+                  AND (client_id = ? OR business_owner_id = ? OR (? != '' AND LOWER(client_email) = LOWER(?)) OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
+                  AND attached_file IS NOT NULL
+            `).all(req.user.id, client.id || -1, client.business_owner_id || -1, client.email || '', client.email || '', client.name || '', client.email || '');
             clientRequests.forEach(reqRec => {
                 const fileExt = (reqRec.attached_file || '').split('.').pop().toLowerCase();
                 const isPdf = fileExt === 'pdf' || (reqRec.doc_type || '').toLowerCase().includes('pdf');
@@ -2154,9 +2285,9 @@ const caController = {
             const clientTasks = await db.prepare(`
                 SELECT * FROM ca_tasks 
                 WHERE ca_user_id = ? 
-                  AND (client_id = ? OR business_owner_id = ? OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
+                  AND (client_id = ? OR business_owner_id = ? OR (? != '' AND LOWER(client_email) = LOWER(?)) OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
                   AND attached_file IS NOT NULL
-            `).all(req.user.id, client.id, client.business_owner_id, client.name, client.email || '');
+            `).all(req.user.id, client.id || -1, client.business_owner_id || -1, client.email || '', client.email || '', client.name || '', client.email || '');
             clientTasks.forEach(taskRec => {
                 const fileExt = (taskRec.attached_file || '').split('.').pop().toLowerCase();
                 const isPdf = fileExt === 'pdf';

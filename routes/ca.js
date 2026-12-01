@@ -79,6 +79,7 @@ router.post('/documents/files', caController.addFile);
 router.delete('/documents/files/:id', caController.deleteFile);
 
 // Teams & Team Requests System
+router.get('/team-permissions', caController.getTeamPermissions);
 router.get('/team-members', caController.getTeamMembers);
 router.delete('/team-members/:id', caController.removeTeamMember);
 router.get('/team-requests', caController.getTeamRequests);

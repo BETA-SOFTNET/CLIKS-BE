@@ -1,9 +1,12 @@
 const express = require('express');
 const router = express.Router();
-const { getProfile, updateProfile, changePassword, getSubscriptionDetails } = require('../controllers/profileController');
+const { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial } = require('../controllers/profileController');
 
 // GET    /profile/subscription/:email - Get subscription details
 router.get('/subscription/:email', getSubscriptionDetails);
+
+// POST   /profile/start-trial        - Activate admin-configured trial period for eligible account
+router.post('/start-trial', startTrial);
 
 // GET    /profile                    — Get the currently authenticated user's profile
 router.get('/', getProfile);

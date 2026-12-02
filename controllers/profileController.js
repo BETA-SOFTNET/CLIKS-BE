@@ -4,6 +4,14 @@ const { randomUUID } = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
+const {
+  ensureTrialColumns,
+  parseActiveSubscriptions,
+  getTrialConfig,
+  hasUsedTrial,
+  buildTrialSubscriptionPayload,
+  enforceTrialExpiration
+} = require('../utils/trialUtils');
 
 // Helper: strip password_hash from user row
 const initColumns = async () => {
@@ -11,6 +19,8 @@ const initColumns = async () => {
     'tier TEXT DEFAULT \'Free Plan\'',
     'subscription_days_remaining INTEGER DEFAULT 0',
     'active_subscriptions TEXT',
+    'trial_used INTEGER DEFAULT 0',
+    'trial_started_at TEXT',
     'favorite_products TEXT',
     'receive_purchase_data INTEGER DEFAULT 1',
     'business_name TEXT',
@@ -44,7 +54,7 @@ const safeUser = (user) => {
   }
 
   const userCreatedAt = user.created_at || new Date().toISOString();
-  const rawBusiness = parsedSubs?.business || { active: true, plan: user.tier || 'Trial Plan' };
+  const rawBusiness = parsedSubs?.business || { active: true, plan: user.tier || 'Free Plan' };
   const rawFinPro = parsedSubs?.fin_pro || (Boolean(user.finpro_plan || user.ca_plan) ? { active: true, plan: user.finpro_plan || user.ca_plan } : null);
   const rawInvestor = parsedSubs?.investor || (Boolean(user.investor_plan || user.betaclub_investor_plan) ? { active: true, plan: user.investor_plan || user.betaclub_investor_plan } : null);
   const rawPoster = parsedSubs?.poster || (Boolean(user.poster_plan || user.founder_plan) ? { active: true, plan: user.poster_plan || user.founder_plan } : null);
@@ -52,9 +62,20 @@ const safeUser = (user) => {
   const enrichSub = (sub, defaultPlan, defaultDays = 365) => {
     if (!sub) return { active: false, plan: null };
     const plan = sub.plan || defaultPlan;
+    if (plan === 'Free Plan') {
+      return {
+        ...sub,
+        active: sub.active ?? true,
+        plan: 'Free Plan',
+        duration_days: 0,
+        startDate: sub.startDate || userCreatedAt,
+        expiryDate: null,
+        valid_until: null
+      };
+    }
     const startDate = sub.startDate || sub.updated_at || userCreatedAt;
     const isMonthly = String(plan).toLowerCase().includes('monthly');
-    const isTrial = String(plan).toLowerCase().includes('trial') || plan === 'Free Plan';
+    const isTrial = String(plan).toLowerCase().includes('trial');
     const duration = sub.duration_days || (isTrial ? (Number(user.subscription_days_remaining) || 15) : (isMonthly ? 30 : defaultDays));
     const startMs = new Date(startDate).getTime() || Date.now();
     const expiryDate = sub.expiryDate || sub.valid_until || new Date(startMs + duration * 24 * 60 * 60 * 1000).toISOString();
@@ -69,7 +90,7 @@ const safeUser = (user) => {
     };
   };
 
-  const businessSub = enrichSub(rawBusiness, user.tier || 'Trial Plan', 365);
+  const businessSub = enrichSub(rawBusiness, user.tier || 'Free Plan', 365);
   safe.active_subscriptions = {
     business: businessSub,
     fin_pro: enrichSub(rawFinPro, 'Fin-Pro Solo', 365),
@@ -77,7 +98,10 @@ const safeUser = (user) => {
     poster: { active: false, plan: null }
   };
 
-  if (businessSub && businessSub.expiryDate) {
+  if (businessSub.plan === 'Free Plan') {
+    safe.days_remaining = 0;
+    safe.subscription_days_remaining = 0;
+  } else if (businessSub && businessSub.expiryDate) {
     const now = Date.now();
     const expMs = new Date(businessSub.expiryDate).getTime();
     const remaining = Math.max(0, Math.ceil((expMs - now) / (1000 * 60 * 60 * 24)));
@@ -86,6 +110,9 @@ const safeUser = (user) => {
   } else {
     safe.days_remaining = user.subscription_days_remaining ?? 0;
   }
+
+  safe.trial_used = hasUsedTrial(user, safe.active_subscriptions);
+  safe.trial_expired = Boolean(safe.active_subscriptions?.business?.trial_expired);
 
   safe.business_name = user.business_name || null;
   safe.gstin = user.gstin || null;
@@ -140,6 +167,8 @@ const getProfile = async (req, res) => {
     return sendSuccess(res, safe);
   }
   
+  await ensureTrialColumns();
+  await enforceTrialExpiration(user);
   const finalUser = safeUser(user);
   try {
     const caVer = await db.prepare("SELECT status FROM ca_verifications WHERE user_id = ? ORDER BY id DESC LIMIT 1").get(user.id);
@@ -281,6 +310,43 @@ const changePassword = async (req, res) => {
   return sendSuccess(res, { message: 'Password updated' }, 'Password updated');
 };
 
+// ── POST /start-trial — Activate admin-configured trial period ─────────────────
+const startTrial = async (req, res) => {
+  if (!req.user || !req.user.id) {
+    return sendError(res, 'Unauthorized', 401, 'UNAUTHORIZED');
+  }
+
+  await ensureTrialColumns();
+  const { defaultTrialDays, trialEnabled } = await getTrialConfig();
+  if (!trialEnabled) {
+    return sendError(res, 'Trial period is currently disabled by administrator.', 403, 'FORBIDDEN');
+  }
+
+  const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!user) return sendError(res, 'User not found', 404, 'NOT_FOUND');
+
+  await enforceTrialExpiration(user);
+  const existingSubs = parseActiveSubscriptions(user.active_subscriptions);
+
+  if (hasUsedTrial(user, existingSubs)) {
+    return sendError(res, 'Trial period has already been used for this account.', 400, 'TRIAL_ALREADY_USED');
+  }
+
+  if (user.tier && user.tier !== 'Free Plan') {
+    return sendError(res, `An active plan (${user.tier}) is already enabled on this account.`, 400, 'PLAN_ACTIVE');
+  }
+
+  const nowIso = new Date().toISOString();
+  const trialPayload = buildTrialSubscriptionPayload(defaultTrialDays, existingSubs, nowIso);
+
+  await db.prepare(
+    'UPDATE users SET tier = ?, subscription_days_remaining = ?, active_subscriptions = ?, trial_used = 1, trial_started_at = ?, updated_at = ? WHERE id = ?'
+  ).run(trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, nowIso, nowIso, user.id);
+
+  const updated = await db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  return sendSuccess(res, safeUser(updated), `Activated ${defaultTrialDays}-day Trial Period with all features unlocked.`);
+};
+
 // ── GET /subscription/:email ──────────────────────────────────────────────────
 const getSubscriptionDetails = async (req, res) => {
   const email = req.params.email;
@@ -289,31 +355,25 @@ const getSubscriptionDetails = async (req, res) => {
     return sendError(res, 'Email parameter is required', 400, 'BAD_REQUEST');
   }
 
+  await ensureTrialColumns();
   const user = await db.prepare('SELECT * FROM users WHERE email = ?').get(email);
   if (!user) return sendError(res, 'User not found', 404, 'NOT_FOUND');
 
-  const now = new Date();
-  const subscribedAt = new Date(user.created_at || now.toISOString());
-  
-  // subscription_days_remaining in the DB actually acts as the total duration (e.g., 365)
-  const totalSubDays = user.subscription_days_remaining || 0;
-
-  // Next due date = Subscribed date + total days
-  const nextDueDate = new Date(subscribedAt.getTime() + totalSubDays * 24 * 60 * 60 * 1000);
-
-  // Actual remaining days = Next due date - Now
-  let actualRemaining = Math.ceil((nextDueDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-  if (actualRemaining < 0) actualRemaining = 0;
+  await enforceTrialExpiration(user);
+  const safe = safeUser(user);
+  const businessSub = safe.active_subscriptions?.business;
 
   const subscriptionDetails = {
     email: user.email,
-    plan_name: user.tier || 'Free Plan',
-    when_subscribed: user.created_at,
-    next_due_date: nextDueDate.toISOString(),
-    subscription_days_remaining: actualRemaining
+    plan_name: safe.tier || 'Free Plan',
+    when_subscribed: businessSub?.startDate || user.created_at,
+    next_due_date: businessSub?.expiryDate || null,
+    subscription_days_remaining: safe.subscription_days_remaining ?? 0,
+    trial_used: Boolean(safe.trial_used),
+    trial_expired: Boolean(safe.trial_expired)
   };
 
   return sendSuccess(res, subscriptionDetails);
 };
 
-module.exports = { getProfile, updateProfile, changePassword, getSubscriptionDetails };
+module.exports = { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial };

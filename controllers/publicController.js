@@ -2,6 +2,7 @@ const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const { paginate } = require('../utils/pagination');
 const { invalidatePublicFeed } = require('../utils/cacheInvalidation');
+const { getTrialConfig: fetchPlatformTrialConfig } = require('../utils/trialUtils');
 
 const resolveAuthorName = (username, settingsStr) => {
   if (settingsStr) {
@@ -105,4 +106,17 @@ const getActiveAnnouncement = async (req, res) => {
   }
 };
 
-module.exports = { getPublicFeed, createPost, likePost, deletePost, getActiveAnnouncement };
+// ── GET /trial-config — Fetch admin-configured trial settings ─────────────────
+const getTrialConfig = async (req, res) => {
+  try {
+    const { defaultTrialDays, trialEnabled } = await fetchPlatformTrialConfig();
+    return sendSuccess(res, {
+      default_trial_days: defaultTrialDays,
+      trial_enabled: trialEnabled
+    }, 'Trial configuration loaded.');
+  } catch (err) {
+    return sendSuccess(res, { default_trial_days: 15, trial_enabled: true });
+  }
+};
+
+module.exports = { getPublicFeed, createPost, likePost, deletePost, getActiveAnnouncement, getTrialConfig };

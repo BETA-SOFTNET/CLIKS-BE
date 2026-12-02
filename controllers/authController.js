@@ -4,6 +4,14 @@ const { sendSuccess, sendError } = require('../utils/response');
 const AppError = require('../utils/AppError');
 const TokenService = require('../utils/tokenService');
 const { ensureReferralsTable } = require('./referralsController');
+const {
+  ensureTrialColumns,
+  parseActiveSubscriptions,
+  getTrialConfig,
+  hasUsedTrial,
+  buildTrialSubscriptionPayload,
+  enforceTrialExpiration
+} = require('../utils/trialUtils');
 
 // ── Helper: Safely decode base64url JWT payload ──────────────────────────────
 const decodeJwtPayload = (token) => {
@@ -189,16 +197,10 @@ const ssoLogin = async (req, res) => {
   // If the user's name is multiple words, extract a username if missing
   const username = email.split('@')[0];
 
-  // Query default trial days from platform_config (defaults to 15)
-  let defaultTrialDays = 15;
-  try {
-    const cfgRow = await db.prepare('SELECT value FROM platform_config WHERE key = ?').get('default_trial_days');
-    if (cfgRow && cfgRow.value && !isNaN(Number(cfgRow.value))) {
-      defaultTrialDays = Math.max(1, parseInt(cfgRow.value, 10));
-    }
-  } catch (cfgErr) {
-    console.warn('Could not read default_trial_days from platform_config:', cfgErr.message);
-  }
+  await ensureTrialColumns();
+
+  // Query admin-configured trial settings
+  const { defaultTrialDays, trialEnabled } = await getTrialConfig();
 
   // Check if user exists
   let user = await db.prepare('SELECT * FROM users WHERE email = ?').get(email);
@@ -208,20 +210,21 @@ const ssoLogin = async (req, res) => {
     const now = new Date().toISOString();
     const role = accountType === 'BUSINESS' ? 'business' : 'user';
     const hash = 'sso-managed'; // No local password
-    const expiryDate = new Date(Date.now() + defaultTrialDays * 24 * 60 * 60 * 1000).toISOString();
-    const initialSubs = JSON.stringify({
-      business: {
-        active: true,
-        plan: 'Trial Plan',
-        startDate: now,
-        duration_days: defaultTrialDays,
-        expiryDate: expiryDate,
-        valid_until: expiryDate
-      },
-      fin_pro: { active: false, plan: null },
-      investor: { active: false, plan: null },
-      poster: { active: false, plan: null }
-    });
+
+    const trialPayload = trialEnabled
+      ? buildTrialSubscriptionPayload(defaultTrialDays, {}, now)
+      : {
+          tier: 'Free Plan',
+          daysRemaining: 0,
+          activeSubscriptionsJson: JSON.stringify({
+            business: { active: true, plan: 'Free Plan', startDate: now, duration_days: 0 },
+            fin_pro: { active: false, plan: null },
+            investor: { active: false, plan: null },
+            poster: { active: false, plan: null }
+          })
+        };
+    const trialUsedFlag = trialEnabled ? 1 : 0;
+    const trialStart = trialEnabled ? now : null;
 
     // Try to use email prefix as username, fallback to full email if prefix is taken
     let finalUsername = username;
@@ -232,47 +235,43 @@ const ssoLogin = async (req, res) => {
 
     try {
       const info = await db.prepare(
-        'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(finalUsername, email, hash, role, 'Trial Plan', defaultTrialDays, initialSubs, now, now);
+        'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, now, now);
 
-      user = await db.prepare('SELECT id, username, email, role, created_at, tier, subscription_days_remaining, active_subscriptions FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
+      user = await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
     } catch (dbErr) {
       // Final safety fallback if even full email as username somehow fails (e.g. race condition)
       if (dbErr.message.includes('UNIQUE constraint failed: users.username') || dbErr.message.includes('duplicate key value')) {
         finalUsername = `${username}_${Math.floor(Math.random() * 10000)}`;
         const info = await db.prepare(
-          'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(finalUsername, email, hash, role, 'Trial Plan', defaultTrialDays, initialSubs, now, now);
-        user = await db.prepare('SELECT id, username, email, role, created_at, tier, subscription_days_remaining, active_subscriptions FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
+          'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, now, now);
+        user = await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
       } else {
         throw dbErr;
       }
     }
-  } else if (!user.tier || user.tier === 'Free Plan') {
-    // If existing account has no active plan or is on Free Plan, initialize trial
-    const now = new Date().toISOString();
-    const expiryDate = new Date(Date.now() + defaultTrialDays * 24 * 60 * 60 * 1000).toISOString();
-    const initialSubs = JSON.stringify({
-      business: {
-        active: true,
-        plan: 'Trial Plan',
-        startDate: user.created_at || now,
-        duration_days: defaultTrialDays,
-        expiryDate: expiryDate,
-        valid_until: expiryDate
-      },
-      fin_pro: { active: false, plan: null },
-      investor: { active: false, plan: null },
-      poster: { active: false, plan: null }
-    });
-    try {
-      await db.prepare('UPDATE users SET tier = ?, subscription_days_remaining = ?, active_subscriptions = ? WHERE id = ?')
-        .run('Trial Plan', defaultTrialDays, initialSubs, user.id);
-      user.tier = 'Trial Plan';
-      user.subscription_days_remaining = defaultTrialDays;
-      user.active_subscriptions = initialSubs;
-    } catch (updErr) {
-      console.warn('Could not update user to trial plan:', updErr.message);
+  } else {
+    // Enforce auto-downgrade if an existing trial period has ended
+    await enforceTrialExpiration(user);
+
+    // Grant automatic trial ONLY if admin enables trial AND account has not already used/expired its trial
+    if (trialEnabled && (!user.tier || (user.tier === 'Free Plan' && !hasUsedTrial(user)))) {
+      const now = new Date().toISOString();
+      const existingSubs = parseActiveSubscriptions(user.active_subscriptions);
+      const trialPayload = buildTrialSubscriptionPayload(defaultTrialDays, existingSubs, now);
+      try {
+        await db.prepare(
+          'UPDATE users SET tier = ?, subscription_days_remaining = ?, active_subscriptions = ?, trial_used = 1, trial_started_at = ?, updated_at = ? WHERE id = ?'
+        ).run(trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, now, now, user.id);
+        user.tier = trialPayload.tier;
+        user.subscription_days_remaining = trialPayload.daysRemaining;
+        user.active_subscriptions = trialPayload.activeSubscriptionsJson;
+        user.trial_used = 1;
+        user.trial_started_at = now;
+      } catch (updErr) {
+        console.warn('Could not update user to trial plan:', updErr.message);
+      }
     }
   }
 
@@ -328,11 +327,12 @@ const ssoLogin = async (req, res) => {
     account_type: 'business',
     accountType: 'BUSINESS',
     tier: user.tier,
-    subscription_days_remaining: user.subscription_days_remaining,
-    days_remaining: user.subscription_days_remaining,
+    subscription_days_remaining: user.subscription_days_remaining ?? 0,
+    days_remaining: user.subscription_days_remaining ?? 0,
     active_subscriptions: typeof user.active_subscriptions === 'string'
       ? JSON.parse(user.active_subscriptions)
       : user.active_subscriptions,
+    trial_used: hasUsedTrial(user),
     receive_purchase_data: user.receive_purchase_data,
     created_at: user.created_at
   };
@@ -458,39 +458,34 @@ const register = async (req, res) => {
 
   const ownReferralCode = `CLIKS-BIZ-${Math.floor(10000 + Math.random() * 90000)}X`;
 
-  // Fetch admin configured trial days
-  let defaultTrialDays = 15;
-  try {
-    const cfgRow = await db.prepare('SELECT value FROM platform_config WHERE key = ?').get('default_trial_days');
-    if (cfgRow && cfgRow.value && !isNaN(Number(cfgRow.value))) {
-      defaultTrialDays = Math.max(1, parseInt(cfgRow.value, 10));
-    }
-  } catch (cfgErr) {
-    console.warn('Could not read default_trial_days from platform_config:', cfgErr.message);
-  }
+  await ensureTrialColumns();
 
-  const expiryDate = new Date(Date.now() + defaultTrialDays * 24 * 60 * 60 * 1000).toISOString();
-  const initialSubs = JSON.stringify({
-    business: {
-      active: true,
-      plan: 'Trial Plan',
-      startDate: now,
-      duration_days: defaultTrialDays,
-      expiryDate: expiryDate,
-      valid_until: expiryDate
-    },
-    fin_pro: { active: false, plan: null },
-    investor: { active: false, plan: null },
-    poster: { active: false, plan: null }
-  });
+  // Fetch admin-configured trial settings
+  const { defaultTrialDays, trialEnabled } = await getTrialConfig();
+
+  const trialPayload = trialEnabled
+    ? buildTrialSubscriptionPayload(defaultTrialDays, {}, now)
+    : {
+        tier: 'Free Plan',
+        daysRemaining: 0,
+        activeSubscriptionsJson: JSON.stringify({
+          business: { active: true, plan: 'Free Plan', startDate: now, duration_days: 0 },
+          fin_pro: { active: false, plan: null },
+          investor: { active: false, plan: null },
+          poster: { active: false, plan: null }
+        })
+      };
+  const trialUsedFlag = trialEnabled ? 1 : 0;
+  const trialStart = trialEnabled ? now : null;
 
   // Insert user record with isVerified: true (is_verified: 1)
   const insertUserStmt = db.prepare(`
     INSERT INTO users (
       username, email, password_hash, role, business_name, tier,
       subscription_days_remaining, is_online, created_at, updated_at,
-      referral_code, is_verified, referral_points, active_subscriptions
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      referral_code, is_verified, referral_points, active_subscriptions,
+      trial_used, trial_started_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const info = await insertUserStmt.run(
@@ -499,15 +494,17 @@ const register = async (req, res) => {
     passwordHash,
     'business',
     rawBusinessName,
-    'Trial Plan',
-    defaultTrialDays,
+    trialPayload.tier,
+    trialPayload.daysRemaining,
     1,
     now,
     now,
     ownReferralCode,
     1, // is_verified: true
     initialBonusPoints,
-    initialSubs
+    trialPayload.activeSubscriptionsJson,
+    trialUsedFlag,
+    trialStart
   );
 
   const newUserId = info.lastInsertRowid || info.id;
@@ -623,8 +620,11 @@ const register = async (req, res) => {
     role: 'business',
     account_type: 'business',
     accountType: 'BUSINESS',
-    tier: newUser.tier || 'Starter Plan',
-    subscription_days_remaining: newUser.subscription_days_remaining || 365,
+    tier: newUser.tier || 'Free Plan',
+    subscription_days_remaining: newUser.subscription_days_remaining ?? 0,
+    days_remaining: newUser.subscription_days_remaining ?? 0,
+    active_subscriptions: parseActiveSubscriptions(newUser.active_subscriptions),
+    trial_used: hasUsedTrial(newUser),
     referral_points: initialBonusPoints,
     bonusPoints: initialBonusPoints,
     is_verified: true,
@@ -669,11 +669,15 @@ const login = async (req, res) => {
     return sendError(res, 'Invalid credentials', 401, 'UNAUTHORIZED');
   }
 
+  await ensureTrialColumns();
+  await enforceTrialExpiration(user);
+
   const now = new Date().toISOString();
   await db.prepare('UPDATE users SET is_online = 1, login_at = ?, last_seen_at = ? WHERE id = ?').run(now, now, user.id);
 
   const { accessToken, refreshToken } = await TokenService.issueEnhancedTokens(user);
 
+  const parsedSubs = parseActiveSubscriptions(user.active_subscriptions);
   const safeUser = {
     id: user.id,
     username: user.username,
@@ -684,8 +688,12 @@ const login = async (req, res) => {
     role: (user.role === 'admin' || user.role === 'business_admin') ? 'business_admin' : (user.role || 'business'),
     account_type: 'business',
     accountType: 'BUSINESS',
-    tier: user.tier || 'Starter Plan',
-    subscription_days_remaining: user.subscription_days_remaining || 365,
+    tier: user.tier || 'Free Plan',
+    subscription_days_remaining: user.subscription_days_remaining ?? 0,
+    days_remaining: user.subscription_days_remaining ?? 0,
+    active_subscriptions: parsedSubs,
+    trial_used: hasUsedTrial(user, parsedSubs),
+    trial_expired: Boolean(parsedSubs?.business?.trial_expired),
     is_verified: true,
     isVerified: true,
     created_at: user.created_at
@@ -708,10 +716,14 @@ const getMe = async (req, res) => {
     return sendError(res, 'Unauthorized', 401, 'UNAUTHORIZED');
   }
 
+  await ensureTrialColumns();
   let user = null;
   if (req.user.id) {
     try {
-      user = await db.prepare('SELECT id, username, email, role, business_name, tier, subscription_days_remaining, created_at FROM users WHERE id = ?').get(req.user.id);
+      user = await db.prepare('SELECT id, username, email, role, business_name, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, created_at FROM users WHERE id = ?').get(req.user.id);
+      if (user) {
+        await enforceTrialExpiration(user);
+      }
     } catch (e) {}
   }
 
@@ -724,6 +736,7 @@ const getMe = async (req, res) => {
 
   const username = user?.username || req.user.username || (req.user.email ? req.user.email.split('@')[0] : 'User');
   const isFinProVerified = caVer?.status === 'VERIFIED';
+  const parsedSubs = parseActiveSubscriptions(user?.active_subscriptions);
   const safeData = {
     id: user?.id || req.user.id,
     username: username,
@@ -735,7 +748,12 @@ const getMe = async (req, res) => {
     account_type: req.user.account_type || 'business',
     accountType: req.user.accountType || 'BUSINESS',
     business: true,
-    tier: user?.tier || 'Starter Plan',
+    tier: user?.tier || 'Free Plan',
+    subscription_days_remaining: user?.subscription_days_remaining ?? 0,
+    days_remaining: user?.subscription_days_remaining ?? 0,
+    active_subscriptions: parsedSubs,
+    trial_used: hasUsedTrial(user, parsedSubs),
+    trial_expired: Boolean(parsedSubs?.business?.trial_expired),
     is_finpro_verified: isFinProVerified,
     ca_verification_status: caVer?.status || 'UNVERIFIED',
     is_ca: isFinProVerified ? 1 : 0,

@@ -1096,10 +1096,157 @@ const billingController = {
     },
 
     // 14. Import / Export
-    importInvoices: async (req, res) => sendSuccess(res, null, 'Invoices imported successfully'),
+    importInvoices: async (req, res) => {
+        const rawList = req.body?.invoices || req.body?.sales || req.body?.data || (Array.isArray(req.body) ? req.body : null);
+        if (!rawList || !Array.isArray(rawList) || rawList.length === 0) {
+            return sendError(res, 'Invoices array is required', 400);
+        }
+
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toNullableInt = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            const n = parseInt(val, 10);
+            return Number.isNaN(n) ? null : n;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+        const toJsonStr = (val) => {
+            if (val === undefined || val === null || val === '') return '[]';
+            return typeof val === 'string' ? val : JSON.stringify(val);
+        };
+
+        try {
+            const invoiceCols = [
+                "client_gstin TEXT", "billing_address TEXT", "shipping_address TEXT",
+                "tax_amount REAL DEFAULT 0", "total_amount REAL DEFAULT 0", "paid_amount REAL DEFAULT 0",
+                "due_amount REAL DEFAULT 0", "bank_account_id TEXT", "discount_amount REAL DEFAULT 0",
+                "round_off REAL DEFAULT 0", "payment_mode TEXT", "invoice_type TEXT", "tax_type TEXT",
+                "sendToCustomerHistory INTEGER DEFAULT 1", "sendPurchaseHistoryToCustomer INTEGER DEFAULT 1",
+                "customer_id INTEGER", "existing_loyalty_points REAL DEFAULT 0", "loyalty_points_earned REAL DEFAULT 0",
+                "loyalty_points_redeemed REAL DEFAULT 0", "loyalty_discount_amount REAL DEFAULT 0",
+                "remaining_loyalty_points REAL DEFAULT 0", "notes TEXT",
+                "supplier_confirmation_status TEXT DEFAULT 'PENDING'", "confirmed_at TEXT",
+                "supplier_response_type TEXT", "supplier_status_message TEXT", "expected_available_date TEXT",
+                "supplier_response_items TEXT", "AckNo TEXT", "AckDt TEXT", "Irn TEXT", "SignedQRCode TEXT",
+                "branch_id INTEGER", "branch_name TEXT", "shop_name TEXT", "shop_address TEXT",
+                "shop_phone TEXT", "shop_email TEXT", "shop_gstin TEXT", "store_credit_redeemed REAL DEFAULT 0",
+                "showroom_promo_id INTEGER", "showroom_promo_name TEXT", "showroom_promo_discount REAL DEFAULT 0"
+            ];
+            for (const col of invoiceCols) {
+                try { await db.prepare(`ALTER TABLE business_invoices ADD COLUMN ${col}`).run(); } catch (_) {}
+            }
+
+            const now = new Date().toISOString();
+            const importTx = db.transaction(async () => {
+                const insertStmt = db.prepare(`
+                    INSERT INTO business_invoices (
+                        user_id, invoice_number, client_name, client_email, amount, status,
+                        due_date, items, client_gstin, billing_address, shipping_address,
+                        tax_amount, total_amount, paid_amount, due_amount, bank_account_id,
+                        discount_amount, round_off, payment_mode, invoice_type, tax_type,
+                        sendToCustomerHistory, sendPurchaseHistoryToCustomer, customer_id,
+                        existing_loyalty_points, loyalty_points_earned, loyalty_points_redeemed,
+                        loyalty_discount_amount, remaining_loyalty_points, notes,
+                        supplier_confirmation_status, confirmed_at, supplier_response_type,
+                        supplier_status_message, expected_available_date, supplier_response_items,
+                        AckNo, AckDt, Irn, SignedQRCode, branch_id, branch_name,
+                        shop_name, shop_address, shop_phone, shop_email, shop_gstin,
+                        store_credit_redeemed, showroom_promo_id, showroom_promo_name, showroom_promo_discount,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
+
+                for (let idx = 0; idx < rawList.length; idx++) {
+                    const item = rawList[idx];
+                    const clientName = toStr(item.client_name || item.customer_name);
+                    if (!clientName) {
+                        throw new Error('Client name is required for all imported sales invoices');
+                    }
+
+                    const invoiceNumber = toStr(item.invoice_number, `INV-IMP-${Date.now().toString().slice(-5)}-${idx + 1}`);
+                    const amount = toNum(item.amount, 0);
+                    const taxAmount = toNum(item.tax_amount, 0);
+                    const discountAmount = toNum(item.discount_amount, 0);
+                    const totalAmount = toNum(item.total_amount, amount + taxAmount - discountAmount);
+                    const paidAmount = toNum(item.paid_amount, 0);
+                    const dueAmount = toNum(item.due_amount, Math.max(0, totalAmount - paidAmount));
+
+                    await insertStmt.run(
+                        req.user.id,
+                        invoiceNumber,
+                        clientName,
+                        toStr(item.client_email, null),
+                        amount,
+                        toStr(item.status, 'Draft'),
+                        toStr(item.due_date, null),
+                        toJsonStr(item.items),
+                        toStr(item.client_gstin, null),
+                        toStr(item.billing_address, null),
+                        toStr(item.shipping_address, null),
+                        taxAmount,
+                        totalAmount,
+                        paidAmount,
+                        dueAmount,
+                        toStr(item.bank_account_id, null),
+                        discountAmount,
+                        toNum(item.round_off, 0),
+                        toStr(item.payment_mode, null),
+                        toStr(item.invoice_type, null),
+                        toStr(item.tax_type, null),
+                        toNum(item.sendToCustomerHistory, 1),
+                        toNum(item.sendPurchaseHistoryToCustomer, 1),
+                        toNullableInt(item.customer_id),
+                        toNum(item.existing_loyalty_points, 0),
+                        toNum(item.loyalty_points_earned, 0),
+                        toNum(item.loyalty_points_redeemed, 0),
+                        toNum(item.loyalty_discount_amount, 0),
+                        toNum(item.remaining_loyalty_points, 0),
+                        toStr(item.notes, null),
+                        toStr(item.supplier_confirmation_status, 'PENDING'),
+                        toStr(item.confirmed_at, null),
+                        toStr(item.supplier_response_type, null),
+                        toStr(item.supplier_status_message, null),
+                        toStr(item.expected_available_date, null),
+                        item.supplier_response_items ? toJsonStr(item.supplier_response_items) : null,
+                        toStr(item.AckNo, null),
+                        toStr(item.AckDt, null),
+                        toStr(item.Irn, null),
+                        toStr(item.SignedQRCode, null),
+                        toNullableInt(item.branch_id),
+                        toStr(item.branch_name, null),
+                        toStr(item.shop_name, null),
+                        toStr(item.shop_address, null),
+                        toStr(item.shop_phone, null),
+                        toStr(item.shop_email, null),
+                        toStr(item.shop_gstin, null),
+                        toNum(item.store_credit_redeemed, 0),
+                        toNullableInt(item.showroom_promo_id),
+                        toStr(item.showroom_promo_name, null),
+                        toNum(item.showroom_promo_discount, 0),
+                        toStr(item.created_at, now),
+                        now
+                    );
+                }
+                return rawList.length;
+            });
+
+            const count = await importTx();
+            return sendSuccess(res, { count }, `${count} invoice(s) imported successfully`);
+        } catch (error) {
+            console.error('[Billing Controller] Error importing invoices:', error);
+            return sendError(res, error.message || 'Failed to import invoices', 500);
+        }
+    },
     exportInvoices: async (req, res) => {
         try {
-            const invoices = await db.prepare('SELECT * FROM business_invoices WHERE user_id = ?').all(req.user.id);
+            const invoices = await db.prepare('SELECT * FROM business_invoices WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
             return sendSuccess(res, invoices, 'Invoices exported successfully');
         } catch (e) { return sendError(res, 'Export failed', 500); }
     },

@@ -2086,14 +2086,226 @@ const purchaseController = {
 
     // 22. Bulk Import/Export
     importPurchases: async (req, res) => {
-        return sendSuccess(res, null, 'Purchases imported successfully');
+        const rawList = req.body?.purchases || req.body?.data || (Array.isArray(req.body) ? req.body : null);
+        if (!rawList || !Array.isArray(rawList) || rawList.length === 0) {
+            return sendError(res, 'Purchases array is required', 400);
+        }
+
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toNullableInt = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            const n = parseInt(val, 10);
+            return Number.isNaN(n) ? null : n;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+        const toJsonStr = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            return typeof val === 'string' ? val : JSON.stringify(val);
+        };
+
+        try {
+            const purchaseCols = [
+                "purchase_type TEXT DEFAULT 'GST'",
+                "purchase_date TEXT",
+                "due_date TEXT",
+                "doc_type TEXT DEFAULT 'PO'",
+                "status TEXT DEFAULT 'Approved'",
+                "supplier_gstin TEXT",
+                "billing_address TEXT",
+                "contact_number TEXT",
+                "warehouse_id TEXT DEFAULT 'Main Godown'",
+                "purchase_by TEXT",
+                "payment_status TEXT DEFAULT 'pending'",
+                "payment_mode TEXT DEFAULT 'Cash'",
+                "bank_account_id TEXT",
+                "paid_amount REAL DEFAULT 0",
+                "advance_amount REAL DEFAULT 0",
+                "shipping_charge REAL DEFAULT 0",
+                "round_off REAL DEFAULT 0",
+                "place_of_supply TEXT DEFAULT 'Maharashtra'",
+                "return_reason TEXT",
+                "subtotal REAL DEFAULT 0",
+                "total_discount REAL DEFAULT 0",
+                "total_tax REAL DEFAULT 0",
+                "grand_total REAL DEFAULT 0",
+                "supplier_confirmation_status TEXT DEFAULT 'PENDING'",
+                "confirmed_at TEXT",
+                "supplier_response_type TEXT",
+                "supplier_status_message TEXT",
+                "expected_available_date TEXT",
+                "supplier_response_items TEXT",
+                "branch_id INTEGER",
+                "branch_name TEXT"
+            ];
+            for (const col of purchaseCols) {
+                try { await db.prepare(`ALTER TABLE business_purchases ADD COLUMN ${col}`).run(); } catch (_) {}
+            }
+
+            const purchaseItemCols = [
+                "sku TEXT", "batch_number TEXT", "expiry_date TEXT", "received_quantity REAL DEFAULT 0",
+                "free_quantity REAL DEFAULT 0", "primary_unit TEXT DEFAULT 'pcs'", "purchase_price REAL DEFAULT 0",
+                "discount REAL DEFAULT 0", "gst_percentage REAL DEFAULT 18", "tax_amount REAL DEFAULT 0",
+                "total REAL DEFAULT 0", "item_status TEXT DEFAULT 'CONFIRMED'", "unit TEXT DEFAULT 'PCS'",
+                "available_quantity REAL", "item_availability_status TEXT", "product_id INTEGER"
+            ];
+            for (const col of purchaseItemCols) {
+                try { await db.prepare(`ALTER TABLE business_purchase_items ADD COLUMN ${col}`).run(); } catch (_) {}
+            }
+
+            const now = new Date().toISOString();
+            const today = now.slice(0, 10);
+
+            const importTx = db.transaction(async () => {
+                const insertStmt = db.prepare(`
+                    INSERT INTO business_purchases (
+                        user_id, purchase_number, purchase_type, purchase_date, due_date, doc_type,
+                        status, supplier_name, supplier_gstin, billing_address, contact_number,
+                        warehouse_id, purchase_by, payment_status, payment_mode, bank_account_id,
+                        paid_amount, advance_amount, shipping_charge, round_off, place_of_supply,
+                        return_reason, subtotal, total_discount, total_tax, grand_total,
+                        supplier_confirmation_status, confirmed_at, supplier_response_type,
+                        supplier_status_message, expected_available_date, supplier_response_items,
+                        branch_id, branch_name, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
+
+                const insertItemStmt = db.prepare(`
+                    INSERT INTO business_purchase_items (
+                        purchase_id, product_name, sku, batch_number, expiry_date,
+                        quantity, received_quantity, free_quantity, primary_unit,
+                        purchase_price, discount, gst_percentage, tax_amount, total,
+                        item_status, unit, available_quantity, item_availability_status, product_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
+
+                for (let idx = 0; idx < rawList.length; idx++) {
+                    const item = rawList[idx];
+                    const supplierName = toStr(item.supplier_name);
+                    if (!supplierName) {
+                        throw new Error('Supplier name is required for all imported purchases');
+                    }
+
+                    const purchaseNumber = toStr(item.purchase_number, `PUR-IMP-${Date.now().toString().slice(-5)}-${idx + 1}`);
+                    const purchaseDate = toStr(item.purchase_date, today);
+                    const dueDate = toStr(item.due_date, purchaseDate);
+                    const subtotal = toNum(item.subtotal, 0);
+                    const totalTax = toNum(item.total_tax, 0);
+                    const totalDiscount = toNum(item.total_discount, 0);
+                    const grandTotal = toNum(item.grand_total, subtotal + totalTax - totalDiscount);
+
+                    const info = await insertStmt.run(
+                        req.user.id,
+                        purchaseNumber,
+                        toStr(item.purchase_type, 'GST'),
+                        purchaseDate,
+                        dueDate,
+                        toStr(item.doc_type, 'PO'),
+                        toStr(item.status, 'Approved'),
+                        supplierName,
+                        toStr(item.supplier_gstin, null),
+                        toStr(item.billing_address, null),
+                        toStr(item.contact_number, null),
+                        toStr(item.warehouse_id, 'Main Godown'),
+                        toStr(item.purchase_by, null),
+                        toStr(item.payment_status, 'pending'),
+                        toStr(item.payment_mode, 'Cash'),
+                        toStr(item.bank_account_id, null),
+                        toNum(item.paid_amount, 0),
+                        toNum(item.advance_amount, 0),
+                        toNum(item.shipping_charge, 0),
+                        toNum(item.round_off, 0),
+                        toStr(item.place_of_supply, 'Maharashtra'),
+                        toStr(item.return_reason, null),
+                        subtotal,
+                        totalDiscount,
+                        totalTax,
+                        grandTotal,
+                        toStr(item.supplier_confirmation_status, 'PENDING'),
+                        toStr(item.confirmed_at, null),
+                        toStr(item.supplier_response_type, null),
+                        toStr(item.supplier_status_message, null),
+                        toStr(item.expected_available_date, null),
+                        toJsonStr(item.supplier_response_items),
+                        toNullableInt(item.branch_id),
+                        toStr(item.branch_name, null),
+                        toStr(item.created_at, now),
+                        now
+                    );
+
+                    const purchaseId = info?.lastInsertRowid;
+                    if (purchaseId && item.items) {
+                        let parsedItems = [];
+                        if (Array.isArray(item.items)) {
+                            parsedItems = item.items;
+                        } else if (typeof item.items === 'string' && item.items.trim().startsWith('[')) {
+                            try { parsedItems = JSON.parse(item.items); } catch (_) {}
+                        }
+                        for (const line of parsedItems) {
+                            if (!line || !line.product_name) continue;
+                            await insertItemStmt.run(
+                                purchaseId,
+                                toStr(line.product_name, 'Item'),
+                                toStr(line.sku, null),
+                                toStr(line.batch_number, null),
+                                toStr(line.expiry_date, null),
+                                toNum(line.quantity, 1),
+                                toNum(line.received_quantity, 0),
+                                toNum(line.free_quantity, 0),
+                                toStr(line.primary_unit, 'pcs'),
+                                toNum(line.purchase_price, 0),
+                                toNum(line.discount, 0),
+                                toNum(line.gst_percentage, 18),
+                                toNum(line.tax_amount, 0),
+                                toNum(line.total, 0),
+                                toStr(line.item_status, 'CONFIRMED'),
+                                toStr(line.unit, 'PCS'),
+                                line.available_quantity !== undefined && line.available_quantity !== null && line.available_quantity !== '' ? toNum(line.available_quantity, 0) : null,
+                                toStr(line.item_availability_status, null),
+                                toNullableInt(line.product_id)
+                            );
+                        }
+                    }
+                }
+                return rawList.length;
+            });
+
+            const count = await importTx();
+            return sendSuccess(res, { count }, `${count} purchase(s) imported successfully`);
+        } catch (error) {
+            console.error('[Purchase Controller] Error importing purchases:', error);
+            return sendError(res, error.message || 'Failed to import purchases', 500);
+        }
     },
 
     exportPurchases: async (req, res) => {
         try {
-            const data = await db.prepare('SELECT * FROM business_purchases WHERE user_id = ?').all(req.user.id);
-            return sendSuccess(res, data, 'Purchases exported successfully');
+            const rows = await db.prepare('SELECT * FROM business_purchases WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
+            if (!rows || rows.length === 0) {
+                return sendSuccess(res, [], 'Purchases exported successfully');
+            }
+            const ids = rows.map(r => r.id);
+            const placeholders = ids.map(() => '?').join(',');
+            const allItems = await db.prepare(`SELECT * FROM business_purchase_items WHERE purchase_id IN (${placeholders})`).all(...ids);
+            const itemsMap = {};
+            for (const it of allItems || []) {
+                if (!itemsMap[it.purchase_id]) itemsMap[it.purchase_id] = [];
+                itemsMap[it.purchase_id].push(it);
+            }
+            const enriched = rows.map(r => ({
+                ...r,
+                items: JSON.stringify(itemsMap[r.id] || [])
+            }));
+            return sendSuccess(res, enriched, 'Purchases exported successfully');
         } catch (error) {
+            console.error('[Purchase Controller] Error exporting purchases:', error);
             return sendError(res, 'Failed to export purchases', 500);
         }
     },

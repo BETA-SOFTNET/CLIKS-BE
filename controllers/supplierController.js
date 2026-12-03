@@ -1169,34 +1169,86 @@ const supplierController = {
             return sendError(res, 'Suppliers array is required', 400);
         }
 
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+        const toJsonStr = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            return typeof val === 'string' ? val : JSON.stringify(val);
+        };
+
         try {
             const now = new Date().toISOString();
             const importTx = db.transaction(async () => {
                 const insertStmt = db.prepare(`
                     INSERT INTO business_suppliers (
-                        user_id, name, email, phone, company, gstin, status, city, outstanding_balance, total_purchased, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                        user_id, name, email, phone, company, gstin, status, city,
+                        outstanding_balance, total_purchased, bank_account_number, ifsc_code, upi_id,
+                        documents, reminder_schedule, contact_person, supplier_type, alternate_phone,
+                        website, pan_number, tax_type, place_of_supply, state, address,
+                        billing_address, shipping_address, pincode, country, credit_limit,
+                        payment_terms, opening_balance, supplier_code, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `);
 
-                for (const item of suppliers) {
-                    if (!item.name) {
+                for (let idx = 0; idx < suppliers.length; idx++) {
+                    const item = suppliers[idx];
+                    const supplierName = toStr(item.name);
+                    if (!supplierName) {
                         throw new Error('Supplier name is required for all imported suppliers');
                     }
                     const cleanEmail = item.email ? String(item.email).trim().toLowerCase() : '';
-                    if (!cleanEmail || !cleanEmail.endsWith('@bnxmail.com') || !/^[^\s@]+@bnxmail\.com$/.test(cleanEmail)) {
+                    if (cleanEmail && (!cleanEmail.endsWith('@bnxmail.com') || !/^[^\s@]+@bnxmail\.com$/.test(cleanEmail))) {
                         throw new Error('Use a bnxmail.com email address to continue.');
                     }
+
+                    const openingBalance = toNum(item.opening_balance, toNum(item.outstanding_balance, 0));
+                    const outstandingBalance = toNum(item.outstanding_balance, openingBalance);
+                    const addressVal = toStr(item.address, toStr(item.billing_address, null));
+                    const billingAddress = toStr(item.billing_address, addressVal);
+                    const supplierCode = toStr(item.supplier_code, `SUP-${Date.now().toString().slice(-4)}${idx}`);
+
                     await insertStmt.run(
                         req.user.id,
-                        item.name,
-                        item.email || null,
-                        item.phone || null,
-                        item.company || null,
-                        item.gstin || null,
-                        item.city || null,
-                        item.outstanding_balance || 0,
-                        item.total_purchased || 0,
-                        now,
+                        supplierName,
+                        cleanEmail || null,
+                        toStr(item.phone, null),
+                        toStr(item.company, null),
+                        toStr(item.gstin, null),
+                        toStr(item.status, 'active'),
+                        toStr(item.city, null),
+                        outstandingBalance,
+                        toNum(item.total_purchased, 0),
+                        toStr(item.bank_account_number, null),
+                        toStr(item.ifsc_code, null),
+                        toStr(item.upi_id, null),
+                        toJsonStr(item.documents),
+                        toJsonStr(item.reminder_schedule),
+                        toStr(item.contact_person, null),
+                        toStr(item.supplier_type, 'local'),
+                        toStr(item.alternate_phone, null),
+                        toStr(item.website, null),
+                        toStr(item.pan_number, null),
+                        toStr(item.tax_type, 'registered'),
+                        toStr(item.place_of_supply, null),
+                        toStr(item.state, null),
+                        addressVal,
+                        billingAddress,
+                        toStr(item.shipping_address, null),
+                        toStr(item.pincode, null),
+                        toStr(item.country, 'India'),
+                        toNum(item.credit_limit, 200000),
+                        toStr(item.payment_terms, 'Net 30'),
+                        openingBalance,
+                        supplierCode,
+                        toStr(item.created_at, now),
                         now
                     );
                 }
@@ -1213,7 +1265,7 @@ const supplierController = {
 
     exportSuppliers: async (req, res) => {
         try {
-            const data = await db.prepare('SELECT * FROM business_suppliers WHERE user_id = ?').all(req.user.id);
+            const data = await db.prepare('SELECT * FROM business_suppliers WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
             return sendSuccess(res, data, 'Suppliers exported successfully');
         } catch (error) {
             return sendError(res, 'Failed to export suppliers', 500);

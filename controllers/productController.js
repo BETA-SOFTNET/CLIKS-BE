@@ -1381,39 +1381,145 @@ const productController = {
             return sendError(res, 'Products array is required', 400);
         }
 
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toNullableNum = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            const n = Number(val);
+            return Number.isNaN(n) ? null : n;
+        };
+        const toBoolInt = (val) => {
+            if (val === true || val === 1 || val === '1') return 1;
+            const s = String(val || '').trim().toLowerCase();
+            return (s === 'true' || s === 'yes' || s === '1') ? 1 : 0;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+
+        // Ensure extended columns exist on legacy SQLite schemas before transaction
+        const extraCols = [
+            'display_name TEXT', 'short_name TEXT', 'wholesale_price REAL DEFAULT 0',
+            'dealer_price REAL DEFAULT 0', 'mrp REAL DEFAULT 0', 'discount_percentage REAL DEFAULT 0',
+            'discount REAL DEFAULT 0', "tax_type TEXT DEFAULT 'inclusive'", "primary_unit TEXT DEFAULT 'pcs'",
+            "secondary_unit TEXT DEFAULT 'box'", 'conversion_rate REAL DEFAULT 1', 'rack_location TEXT',
+            'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL'
+        ];
+        for (const col of extraCols) {
+            try { await db.prepare(`ALTER TABLE business_products ADD COLUMN ${col}`).run(); } catch (_) {}
+        }
+
         try {
             const now = new Date().toISOString();
             const importTx = db.transaction(async () => {
                 const insertStmt = db.prepare(`
                     INSERT INTO business_products (
-                        user_id, name, sku, category, status, stock_status, quantity, low_stock_threshold,
-                        purchase_price, selling_price, barcode, serial_number, batch_number, expiry_date,
-                        tax_percentage, warehouse_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'active', 'In Stock', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        user_id, name, display_name, short_name, sku, category, brand, product_type,
+                        unit, primary_unit, secondary_unit, conversion_rate, status, stock_status,
+                        quantity, low_stock_threshold, min_stock, reorder_level, damaged_stock, expired_stock,
+                        purchase_price, selling_price, wholesale_price, dealer_price, mrp,
+                        discount_percentage, discount, barcode, serial_number, batch_number, expiry_date,
+                        tax_percentage, gst_percentage, tax_type, warehouse_id, warehouse, hsn_code,
+                        has_warranty, warranty_period, is_perishable, rack_number, rack_location,
+                        shelf_number, bin_number, zone, item_role, group_id, subgroup_id,
+                        is_group_product, is_weighted, raw_materials, image_url, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `);
 
                 for (const item of products) {
-                    if (!item.name) {
+                    const productName = toStr(item.name);
+                    if (!productName) {
                         throw new Error('Product name is required for all imported products');
                     }
-                    await insertStmt.run(
+
+                    const rawTax = item.tax_percentage !== undefined && item.tax_percentage !== '' ? item.tax_percentage : item.gst_percentage;
+                    const resolvedTax = toNum(rawTax, 18);
+                    const resolvedGst = toNum(item.gst_percentage !== undefined && item.gst_percentage !== '' ? item.gst_percentage : rawTax, resolvedTax);
+                    const resolvedDiscount = toNum(item.discount_percentage !== undefined && item.discount_percentage !== '' ? item.discount_percentage : item.discount, 0);
+                    const resolvedUnit = toStr(item.unit, toStr(item.primary_unit, 'PCS'));
+                    const resolvedPrimaryUnit = toStr(item.primary_unit, resolvedUnit.toLowerCase());
+                    const resolvedWarehouseId = toStr(item.warehouse_id, toStr(item.warehouse, 'Main Godown'));
+                    const resolvedWarehouse = toStr(item.warehouse, resolvedWarehouseId);
+                    const resolvedRackNumber = toStr(item.rack_number, toStr(item.rack_location, null));
+                    const resolvedRackLocation = toStr(item.rack_location, resolvedRackNumber);
+                    const rawHasWarranty = String(item.has_warranty || 'No').trim().toLowerCase();
+                    const finalHasWarranty = (rawHasWarranty === 'yes' || rawHasWarranty === 'true' || rawHasWarranty === '1') ? 'Yes' : 'No';
+                    const rawMaterialsVal = item.raw_materials !== undefined && item.raw_materials !== null && item.raw_materials !== ''
+                        ? (typeof item.raw_materials === 'string' ? item.raw_materials : JSON.stringify(item.raw_materials))
+                        : null;
+                    const qty = toNum(item.quantity, 0);
+                    const lowStockThreshold = toNum(item.low_stock_threshold, 5);
+                    const resolvedStockStatus = toStr(item.stock_status, qty <= lowStockThreshold ? 'Low Stock' : 'In Stock');
+                    const providedBarcode = toStr(item.barcode, null);
+
+                    const info = await insertStmt.run(
                         req.user.id,
-                        item.name,
-                        item.sku || null,
-                        item.category || null,
-                        item.quantity || 0,
-                        item.low_stock_threshold || 5,
-                        item.purchase_price || 0,
-                        item.selling_price || 0,
-                        item.barcode || null,
-                        item.serial_number || null,
-                        item.batch_number || null,
-                        item.expiry_date || null,
-                        (item.tax_percentage !== undefined && item.tax_percentage !== null && item.tax_percentage !== '' && !isNaN(Number(item.tax_percentage))) ? Number(item.tax_percentage) : 18,
-                        item.warehouse_id || 'Main Godown',
-                        now,
+                        productName,
+                        toStr(item.display_name, toStr(item.short_name, null)),
+                        toStr(item.short_name, toStr(item.display_name, null)),
+                        toStr(item.sku, null),
+                        toStr(item.category, null),
+                        toStr(item.brand, null),
+                        toStr(item.product_type, 'product'),
+                        resolvedUnit,
+                        resolvedPrimaryUnit,
+                        toStr(item.secondary_unit, 'box'),
+                        toNum(item.conversion_rate, 1),
+                        toStr(item.status, 'active'),
+                        resolvedStockStatus,
+                        qty,
+                        lowStockThreshold,
+                        toNullableNum(item.min_stock),
+                        toNullableNum(item.reorder_level),
+                        toNum(item.damaged_stock, 0),
+                        toNum(item.expired_stock, 0),
+                        toNum(item.purchase_price, 0),
+                        toNum(item.selling_price, 0),
+                        toNum(item.wholesale_price, 0),
+                        toNum(item.dealer_price, 0),
+                        toNum(item.mrp, 0),
+                        resolvedDiscount,
+                        toNum(item.discount, resolvedDiscount),
+                        providedBarcode,
+                        toStr(item.serial_number, null),
+                        toStr(item.batch_number, null),
+                        toStr(item.expiry_date, null),
+                        resolvedTax,
+                        resolvedGst,
+                        toStr(item.tax_type, 'inclusive'),
+                        resolvedWarehouseId,
+                        resolvedWarehouse,
+                        toStr(item.hsn_code, null),
+                        finalHasWarranty,
+                        finalHasWarranty === 'Yes' ? toStr(item.warranty_period, null) : null,
+                        toBoolInt(item.is_perishable),
+                        resolvedRackNumber,
+                        resolvedRackLocation,
+                        toStr(item.shelf_number, null),
+                        toStr(item.bin_number, null),
+                        toStr(item.zone, null),
+                        toStr(item.item_role, 'standard'),
+                        toNullableNum(item.group_id),
+                        toNullableNum(item.subgroup_id),
+                        toBoolInt(item.is_group_product),
+                        toBoolInt(item.is_weighted),
+                        rawMaterialsVal,
+                        toStr(item.image_url, null),
+                        toStr(item.created_at, now),
                         now
                     );
+
+                    if (!providedBarcode && info && info.lastInsertRowid) {
+                        const generatedBarcode = generateEan13FromId(info.lastInsertRowid, req.user.id);
+                        try {
+                            await db.prepare('UPDATE business_products SET barcode = ? WHERE id = ?').run(generatedBarcode, info.lastInsertRowid);
+                        } catch (_) {}
+                    }
                 }
                 return products.length;
             });
@@ -1428,7 +1534,7 @@ const productController = {
 
     exportProducts: async (req, res) => {
         try {
-            const list = await db.prepare('SELECT * FROM business_products WHERE user_id = ?').all(req.user.id);
+            const list = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
             return sendSuccess(res, list, 'Products exported successfully');
         } catch (error) {
             return sendError(res, 'Failed to export products', 500);

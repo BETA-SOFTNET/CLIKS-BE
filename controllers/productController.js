@@ -4,6 +4,25 @@ const { STANDARD_UNITS } = require('../utils/unitConversion');
 const { getEffectiveBranchId } = require('../utils/branchHelper');
 const { generateEan13FromId, generateUniqueEan13Barcode, backfillMissingBarcodes } = require('../utils/barcodeGenerator');
 
+let productQueryColsEnsured = false;
+const ensureProductQueryColumns = async () => {
+    if (productQueryColsEnsured) return;
+    const alters = [
+        'ALTER TABLE business_purchase_items ADD COLUMN product_id INTEGER',
+        'ALTER TABLE business_purchase_items ADD COLUMN sku TEXT',
+        "ALTER TABLE business_products ADD COLUMN item_role TEXT DEFAULT 'standard'",
+        'ALTER TABLE business_products ADD COLUMN group_id INTEGER',
+        'ALTER TABLE business_products ADD COLUMN subgroup_id INTEGER',
+        "ALTER TABLE business_products ADD COLUMN stock_status TEXT DEFAULT 'In Stock'",
+        'ALTER TABLE business_products ADD COLUMN hsn_code TEXT',
+        'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5'
+    ];
+    for (const sql of alters) {
+        try { await db.prepare(sql).run(); } catch (_) {}
+    }
+    productQueryColsEnsured = true;
+};
+
 const productController = {
     // 1. Create Product
     createProduct: async (req, res) => {
@@ -153,6 +172,7 @@ const productController = {
     getProducts: async (req, res) => {
         const { search, category, status, stock_status, warehouse_id, item_role, group_id, subgroup_id } = req.query;
         try {
+            await ensureProductQueryColumns();
             const branchId = getEffectiveBranchId(req);
             let query = '';
             let params = [];
@@ -234,8 +254,14 @@ const productController = {
             }
 
             query += ` ORDER BY p.name ASC`;
-            const products = await db.prepare(query).all(...params);
-            return sendSuccess(res, products, 'Products retrieved successfully');
+            try {
+                const products = await db.prepare(query).all(...params);
+                return sendSuccess(res, products, 'Products retrieved successfully');
+            } catch (enrichedErr) {
+                console.warn('[Product Controller] Enriched getProducts query failed, falling back to base query:', enrichedErr.message);
+                const fallbackProducts = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY name ASC').all(req.user.id);
+                return sendSuccess(res, fallbackProducts, 'Products retrieved successfully');
+            }
         } catch (error) {
             console.error('[Product Controller] Error fetching products:', error);
             return sendError(res, 'Failed to retrieve products', 500);
@@ -246,6 +272,7 @@ const productController = {
     getProductById: async (req, res) => {
         const { id } = req.params;
         try {
+            await ensureProductQueryColumns();
             const product = await db.prepare(`
                 SELECT 
                     p.*,

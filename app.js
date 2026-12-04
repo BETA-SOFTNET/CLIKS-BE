@@ -39,6 +39,8 @@ app.use(helmet({
 const allowedOrigins = [
   'https://cliksbusiness.com',
   'https://www.cliksbusiness.com',
+  'https://test.cliksbusiness.com',
+  'https://api-test.cliksbusiness.com',
   'https://cliks.beta-softnet.com',
   'http://localhost:3000',
   'http://localhost:5173',
@@ -49,7 +51,9 @@ const allowedOrigins = [
   'https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/',
   'https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io',
   'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io/',
-  'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io'
+  'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io',
+  'https://test.cliksbusiness.com',
+  'https://test.cliksbusiness.com/'
 ];
 
 const corsOptions = {

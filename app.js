@@ -167,6 +167,21 @@ app.get(['/test', '/api/test', '/api/v1/test', '/ping', '/api/v1/accounting/test
   res.json({ success: true, message: 'successfully working', timestamp: new Date().toISOString() })
 );
 
+app.get(['/cicd-check', '/api/cicd-check'], (req, res) =>
+  res.json({
+    success: true,
+    message: 'CI/CD deployment is working',
+    data: {
+      status: 'ok',
+      service: 'CLIKS-BE',
+      environment: process.env.NODE_ENV || 'development',
+      commit: process.env.COOLIFY_COMMIT_SHA || process.env.GIT_COMMIT || process.env.COMMIT_SHA || null,
+      uptime_seconds: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString()
+    }
+  })
+);
+
 
 // ── Auth (no middleware) ──────────────────────────────────────────────────────
 app.use(['/api/v1/auth', '/auth'], require('./routes/auth'));

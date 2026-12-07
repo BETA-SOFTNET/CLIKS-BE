@@ -1,6 +1,15 @@
 const express = require('express');
+const os = require('os');
+const fs = require('fs');
+const multer = require('multer');
 const router = express.Router();
 const productController = require('../controllers/productController');
+const bulkImportJobService = require('../services/bulkImportJobService');
+
+const csvUpload = multer({
+    dest: os.tmpdir(),
+    limits: { fileSize: 250 * 1024 * 1024 } // Up to 250 MB CSV file
+});
 
 // Reports (Define before /:id to avoid conflicts)
 router.get('/reports/stock',        productController.getStockReport);
@@ -21,6 +30,37 @@ router.get('/units',                productController.getUnits);
 // Search, Import/Export & Dashboard
 router.get('/search',                productController.searchProducts);
 router.post('/import',               productController.importProducts);
+router.post('/import-file', csvUpload.single('file'), (req, res) => {
+    if (!req.file) {
+        return res.status(400).json({ success: false, message: 'CSV file is required' });
+    }
+    let columnMap = {};
+    try {
+        columnMap = typeof req.body?.columnMap === 'string'
+            ? JSON.parse(req.body.columnMap)
+            : (req.body?.columnMap || {});
+    } catch (err) {
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+        return res.status(400).json({ success: false, message: 'Invalid columnMap JSON' });
+    }
+    const job = bulkImportJobService.startProductCsvImportJob({
+        userId: req.user.id,
+        filePath: req.file.path,
+        columnMap
+    });
+    return res.status(202).json({
+        success: true,
+        message: 'Background import started',
+        data: job
+    });
+});
+router.get('/import-jobs/:jobId', (req, res) => {
+    const job = bulkImportJobService.getJobStatus(req.params.jobId, req.user.id);
+    if (!job) {
+        return res.status(404).json({ success: false, message: 'Import job not found' });
+    }
+    return res.json({ success: true, data: job });
+});
 router.get('/export',                productController.exportProducts);
 router.get('/dashboard-summary',     productController.getDashboardSummary);
 

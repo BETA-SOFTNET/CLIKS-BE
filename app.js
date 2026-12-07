@@ -109,7 +109,8 @@ const sanitizer = require('./middleware/sanitizer');
 app.use(sanitizer);
 
 // ── Body Parsing ──────────────────────────────────────────────────────────────
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));
 app.use('/api/v1/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));
 app.use('/api/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));

@@ -65,6 +65,17 @@ const productController = {
         const resolvedTax = (rawTax !== undefined && rawTax !== null && rawTax !== '' && !isNaN(Number(rawTax))) ? Number(rawTax) : 18;
         const resolvedBarcode = (barcode && String(barcode).trim()) ? String(barcode).trim() : null;
 
+        if (resolvedBarcode) {
+            try {
+                const existingByBarcode = await db.prepare(
+                    'SELECT id, name FROM business_products WHERE user_id = ? AND LOWER(TRIM(barcode)) = LOWER(?) LIMIT 1'
+                ).get(req.user.id, resolvedBarcode);
+                if (existingByBarcode) {
+                    return sendError(res, `Barcode "${resolvedBarcode}" is already used by "${existingByBarcode.name}". Please use a unique barcode.`, 409);
+                }
+            } catch (_) {}
+        }
+
         const resolvedWarehouseId = warehouse_id || warehouse || 'Main Godown';
         const resolvedWarehouse = warehouse || warehouse_id || 'Main Godown';
         const resolvedBrand = brand || req.body?.brand || null;
@@ -102,6 +113,9 @@ const productController = {
                     req.body.item_role || 'standard', req.body.group_id || null, req.body.subgroup_id || null, is_group_product, is_weighted, raw_materials, now, now
                 );
             } catch (insertError) {
+                if (String(insertError?.message || '').toLowerCase().includes('unique')) {
+                    throw insertError;
+                }
                 // If column is missing in legacy schema, auto-migrate and retry
                 try { await db.prepare("ALTER TABLE business_products ADD COLUMN display_name TEXT").run(); } catch (_) {}
                 try { await db.prepare("ALTER TABLE business_products ADD COLUMN short_name TEXT").run(); } catch (_) {}
@@ -149,6 +163,9 @@ const productController = {
             return sendSuccess(res, created, 'Product created successfully', 201);
         } catch (error) {
             console.error('[Product Controller] Error creating product:', error);
+            if (String(error?.message || '').toLowerCase().includes('unique')) {
+                return sendError(res, 'A product with this barcode or SKU already exists.', 409);
+            }
             // Fallback insert without warranty columns if strict schema constraint failed
             try {
                 const now = new Date().toISOString();
@@ -396,6 +413,15 @@ const productController = {
             const discount_percentage = body.discount_percentage !== undefined ? parseFloat(body.discount_percentage) : (body.discount !== undefined ? parseFloat(body.discount) : (product.discount_percentage || 0));
             const discount = discount_percentage;
             const barcode = body.barcode !== undefined ? body.barcode : product.barcode;
+            const trimmedBarcode = (barcode && String(barcode).trim()) ? String(barcode).trim() : null;
+            if (trimmedBarcode) {
+                const existingByBarcode = await db.prepare(
+                    'SELECT id, name FROM business_products WHERE user_id = ? AND id != ? AND LOWER(TRIM(barcode)) = LOWER(?) LIMIT 1'
+                ).get(req.user.id, product.id, trimmedBarcode);
+                if (existingByBarcode) {
+                    return sendError(res, `Barcode "${trimmedBarcode}" is already used by "${existingByBarcode.name}". Please use a unique barcode.`, 409);
+                }
+            }
             const serial_number = body.serial_number !== undefined ? body.serial_number : product.serial_number;
             const batch_number = body.batch_number !== undefined ? body.batch_number : product.batch_number;
             const expiry_date = body.expiry_date !== undefined ? body.expiry_date : product.expiry_date;

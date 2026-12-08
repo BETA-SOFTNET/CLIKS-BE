@@ -56,6 +56,7 @@ const ensureLoyaltyColumns = async () => {
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 1',
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_allow_credit INTEGER DEFAULT 1',
     "ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_config TEXT DEFAULT '{}'",
+    'ALTER TABLE business_loyalty_settings ADD COLUMN print_prefs_by_size TEXT DEFAULT NULL',
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_show_images INTEGER DEFAULT 1',
     'ALTER TABLE business_loyalty_settings ADD COLUMN point_value_currency REAL DEFAULT 1.0',
     'ALTER TABLE business_loyalty_settings ADD COLUMN min_order_spend REAL DEFAULT 0.0',
@@ -162,6 +163,15 @@ const getProgramSettings = async (req, res) => {
       }
     } catch (_) {}
 
+    let parsedPrintPrefsBySize = null;
+    try {
+      if (row.print_prefs_by_size) {
+        parsedPrintPrefsBySize = typeof row.print_prefs_by_size === 'string' ? JSON.parse(row.print_prefs_by_size) : row.print_prefs_by_size;
+      } else if (parsedKioskConfig && parsedKioskConfig.printPrefsBySize) {
+        parsedPrintPrefsBySize = parsedKioskConfig.printPrefsBySize;
+      }
+    } catch (_) {}
+
     const toBool = (val, fallback = true) => {
       if (val === undefined || val === null) return fallback;
       if (typeof val === 'boolean') return val;
@@ -212,6 +222,8 @@ const getProgramSettings = async (req, res) => {
       pos_show_images: toBool(row.pos_show_images, true),
       posKioskConfig: parsedKioskConfig,
       pos_kiosk_config: parsedKioskConfig,
+      printPrefsBySize: parsedPrintPrefsBySize,
+      print_prefs_by_size: parsedPrintPrefsBySize,
       updatedAt: row.updated_at
     }, 'Loyalty program settings fetched');
   } catch (error) {
@@ -288,6 +300,11 @@ const updateProgramSettings = async (req, res) => {
       const rawCfg = body.posKioskConfig ?? body.pos_kiosk_config;
       posKioskConfigJson = typeof rawCfg === 'object' ? JSON.stringify(rawCfg) : String(rawCfg);
     }
+    let printPrefsBySizeJson = existing?.print_prefs_by_size || null;
+    const rawPrintPrefs = body.printPrefsBySize ?? body.print_prefs_by_size ?? (body.posKioskConfig?.printPrefsBySize ?? body.pos_kiosk_config?.printPrefsBySize);
+    if (rawPrintPrefs !== undefined && rawPrintPrefs !== null) {
+      printPrefsBySizeJson = typeof rawPrintPrefs === 'object' ? JSON.stringify(rawPrintPrefs) : String(rawPrintPrefs);
+    }
     const printPtsEarnedVal = body.printShowPointsEarned !== undefined ? (body.printShowPointsEarned ? 1 : 0) : (existing?.print_show_points_earned !== undefined ? existing.print_show_points_earned : 1);
     const smsNotifVal = body.smsNotificationsEnabled !== undefined ? (body.smsNotificationsEnabled ? 1 : 0) : (existing?.sms_notifications_enabled || 0);
 
@@ -300,7 +317,7 @@ const updateProgramSettings = async (req, res) => {
           tier_config = ?, exclude_tax_from_points = ?, round_down_points = ?, print_show_loyalty = ?,
           print_show_credit = ?, print_show_gst = ?, receipt_printer_size = ?, pos_kiosk_pin = ?,
           pos_kiosk_enabled = ?, pos_allow_credit = ?, pos_show_images = ?, pos_kiosk_config = ?,
-          print_show_points_earned = ?, sms_notifications_enabled = ?, updated_at = ?
+          print_prefs_by_size = ?, print_show_points_earned = ?, sms_notifications_enabled = ?, updated_at = ?
         WHERE user_id = ?
       `).run(
         enabledVal, programName, rsPerPoint, pointsPerRs, pointValue,
@@ -309,7 +326,7 @@ const updateProgramSettings = async (req, res) => {
         tierConfigJson, excludeTaxVal, roundDownVal, printLoyaltyVal,
         printCreditVal, printGstVal, printerSizeVal, posKioskPinVal,
         posKioskEnabledVal, posAllowCreditVal, posShowImagesVal, posKioskConfigJson,
-        printPtsEarnedVal, smsNotifVal, now, userId
+        printPrefsBySizeJson, printPtsEarnedVal, smsNotifVal, now, userId
       );
     } else {
       await db.prepare(`
@@ -320,8 +337,8 @@ const updateProgramSettings = async (req, res) => {
           tier_config, exclude_tax_from_points, round_down_points, print_show_loyalty,
           print_show_credit, print_show_gst, receipt_printer_size, pos_kiosk_pin,
           pos_kiosk_enabled, pos_allow_credit, pos_show_images, pos_kiosk_config,
-          print_show_points_earned, sms_notifications_enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          print_prefs_by_size, print_show_points_earned, sms_notifications_enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         userId, enabledVal, programName, rsPerPoint, pointsPerRs, pointValue,
         minSpend, minRedeem, maxClaimPct, maxPtsPerOrder,
@@ -329,7 +346,7 @@ const updateProgramSettings = async (req, res) => {
         tierConfigJson, excludeTaxVal, roundDownVal, printLoyaltyVal,
         printCreditVal, printGstVal, printerSizeVal, posKioskPinVal,
         posKioskEnabledVal, posAllowCreditVal, posShowImagesVal, posKioskConfigJson,
-        printPtsEarnedVal, smsNotifVal, now, now
+        printPrefsBySizeJson, printPtsEarnedVal, smsNotifVal, now, now
       );
     }
 
@@ -345,10 +362,15 @@ const updateProgramSettings = async (req, res) => {
       s.loyaltyRsPer1Point = rsPerPoint;
       s.loyaltyMaxClaimPercent = maxClaimPct;
       s.print_show_loyalty = Boolean(printLoyaltyVal);
+      s.print_show_credit = Boolean(printCreditVal);
+      s.print_show_gst = Boolean(printGstVal);
+      s.receipt_printer_size = printerSizeVal;
       s.pos_kiosk_enabled = Boolean(posKioskEnabledVal);
       s.pos_allow_credit = Boolean(posAllowCreditVal);
       s.pos_show_images = Boolean(posShowImagesVal);
       s.pos_kiosk_pin = posKioskPinVal;
+      try { s.pos_kiosk_config = JSON.parse(posKioskConfigJson); } catch (_) {}
+      try { if (printPrefsBySizeJson) s.print_prefs_by_size = JSON.parse(printPrefsBySizeJson); } catch (_) {}
       await db.prepare('UPDATE users SET settings = ?, updated_at = ? WHERE id = ?')
         .run(JSON.stringify(s), now, userId);
     } catch (_) {}

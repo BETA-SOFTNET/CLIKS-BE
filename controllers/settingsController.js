@@ -39,6 +39,12 @@ const getSettings = async (req, res) => {
       settings.posKioskEnabled = settings.pos_kiosk_enabled;
       settings.pos_allow_credit = lRow.pos_allow_credit !== undefined ? Boolean(lRow.pos_allow_credit) : true;
       settings.posAllowCredit = settings.pos_allow_credit;
+      try {
+        if (lRow.print_prefs_by_size) {
+          settings.print_prefs_by_size = typeof lRow.print_prefs_by_size === 'string' ? JSON.parse(lRow.print_prefs_by_size) : lRow.print_prefs_by_size;
+          settings.printPrefsBySize = settings.print_prefs_by_size;
+        }
+      } catch (_) {}
     } else {
       if (settings.loyaltyEnabled === undefined && settings.loyalty === undefined) {
         settings.loyaltyEnabled = true;

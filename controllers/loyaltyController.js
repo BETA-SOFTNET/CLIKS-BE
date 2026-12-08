@@ -162,7 +162,17 @@ const getProgramSettings = async (req, res) => {
       }
     } catch (_) {}
 
-    const loyaltyEnabled = Boolean(row.loyalty_enabled);
+    const toBool = (val, fallback = true) => {
+      if (val === undefined || val === null) return fallback;
+      if (typeof val === 'boolean') return val;
+      if (typeof val === 'number') return val !== 0;
+      const s = String(val).trim().toLowerCase();
+      if (s === 'false' || s === '0' || s === 'no' || s === '') return false;
+      if (s === 'true' || s === '1' || s === 'yes') return true;
+      return fallback;
+    };
+
+    const loyaltyEnabled = toBool(row.loyalty_enabled, true);
 
     return sendSuccess(res, {
       loyaltyEnabled: loyaltyEnabled,
@@ -178,28 +188,28 @@ const getProgramSettings = async (req, res) => {
       pointsExpiryMonths: Number(row.points_expiry_months || 0),
       welcomeBonusPoints: Number(row.welcome_bonus_points !== undefined ? row.welcome_bonus_points : 50),
       birthdayBonusPoints: Number(row.birthday_bonus_points !== undefined ? row.birthday_bonus_points : 100),
-      enableTiers: row.enable_tiers !== undefined ? Boolean(row.enable_tiers) : true,
+      enableTiers: toBool(row.enable_tiers, true),
       tierConfig: parsedTiers,
-      excludeTaxFromPoints: row.exclude_tax_from_points !== undefined ? Boolean(row.exclude_tax_from_points) : true,
-      roundDownPoints: row.round_down_points !== undefined ? Boolean(row.round_down_points) : true,
-      printShowLoyalty: Boolean(row.print_show_loyalty),
-      print_show_loyalty: Boolean(row.print_show_loyalty),
-      printShowPointsEarned: row.print_show_points_earned !== undefined ? Boolean(row.print_show_points_earned) : true,
-      smsNotificationsEnabled: Boolean(row.sms_notifications_enabled),
-      printShowCredit: Boolean(row.print_show_credit),
-      print_show_credit: Boolean(row.print_show_credit),
-      printShowGst: row.print_show_gst !== undefined && row.print_show_gst !== null ? Boolean(row.print_show_gst) : true,
-      print_show_gst: row.print_show_gst !== undefined && row.print_show_gst !== null ? Boolean(row.print_show_gst) : true,
+      excludeTaxFromPoints: toBool(row.exclude_tax_from_points, true),
+      roundDownPoints: toBool(row.round_down_points, true),
+      printShowLoyalty: toBool(row.print_show_loyalty, false),
+      print_show_loyalty: toBool(row.print_show_loyalty, false),
+      printShowPointsEarned: toBool(row.print_show_points_earned, true),
+      smsNotificationsEnabled: toBool(row.sms_notifications_enabled, false),
+      printShowCredit: toBool(row.print_show_credit, false),
+      print_show_credit: toBool(row.print_show_credit, false),
+      printShowGst: toBool(row.print_show_gst, true),
+      print_show_gst: toBool(row.print_show_gst, true),
       receiptPrinterSize: row.receipt_printer_size || '3inch',
       receipt_printer_size: row.receipt_printer_size || '3inch',
       posKioskPin: row.pos_kiosk_pin || '1234',
       pos_kiosk_pin: row.pos_kiosk_pin || '1234',
-      posKioskEnabled: row.pos_kiosk_enabled !== undefined && row.pos_kiosk_enabled !== null ? Boolean(row.pos_kiosk_enabled) : true,
-      pos_kiosk_enabled: row.pos_kiosk_enabled !== undefined && row.pos_kiosk_enabled !== null ? Boolean(row.pos_kiosk_enabled) : true,
-      posAllowCredit: row.pos_allow_credit !== undefined && row.pos_allow_credit !== null ? Boolean(row.pos_allow_credit) : true,
-      pos_allow_credit: row.pos_allow_credit !== undefined && row.pos_allow_credit !== null ? Boolean(row.pos_allow_credit) : true,
-      posShowImages: row.pos_show_images !== undefined && row.pos_show_images !== null ? Boolean(row.pos_show_images) : true,
-      pos_show_images: row.pos_show_images !== undefined && row.pos_show_images !== null ? Boolean(row.pos_show_images) : true,
+      posKioskEnabled: toBool(row.pos_kiosk_enabled, true),
+      pos_kiosk_enabled: toBool(row.pos_kiosk_enabled, true),
+      posAllowCredit: toBool(row.pos_allow_credit, true),
+      pos_allow_credit: toBool(row.pos_allow_credit, true),
+      posShowImages: toBool(row.pos_show_images, true),
+      pos_show_images: toBool(row.pos_show_images, true),
       posKioskConfig: parsedKioskConfig,
       pos_kiosk_config: parsedKioskConfig,
       updatedAt: row.updated_at
@@ -335,6 +345,10 @@ const updateProgramSettings = async (req, res) => {
       s.loyaltyRsPer1Point = rsPerPoint;
       s.loyaltyMaxClaimPercent = maxClaimPct;
       s.print_show_loyalty = Boolean(printLoyaltyVal);
+      s.pos_kiosk_enabled = Boolean(posKioskEnabledVal);
+      s.pos_allow_credit = Boolean(posAllowCreditVal);
+      s.pos_show_images = Boolean(posShowImagesVal);
+      s.pos_kiosk_pin = posKioskPinVal;
       await db.prepare('UPDATE users SET settings = ?, updated_at = ? WHERE id = ?')
         .run(JSON.stringify(s), now, userId);
     } catch (_) {}

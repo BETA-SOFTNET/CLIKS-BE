@@ -20,6 +20,15 @@ const ensureProductQueryColumns = async () => {
     for (const sql of alters) {
         try { await db.prepare(sql).run(); } catch (_) {}
     }
+    const indexes = [
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_id ON business_products (user_id, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_name ON business_products (user_id, name)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_sku ON business_products (user_id, sku)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_barcode ON business_products (user_id, barcode)'
+    ];
+    for (const idxSql of indexes) {
+        try { await db.prepare(idxSql).run(); } catch (_) {}
+    }
     productQueryColsEnsured = true;
 };
 
@@ -168,12 +177,18 @@ const productController = {
         }
     },
 
-    // 2. Get Products with dynamic Filters
+    // 2. Get Products with dynamic Filters (paginated for large catalogs)
     getProducts: async (req, res) => {
         const { search, category, status, stock_status, warehouse_id, item_role, group_id, subgroup_id } = req.query;
         try {
             await ensureProductQueryColumns();
             const branchId = getEffectiveBranchId(req);
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 5000);
+            const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+            const offset = req.query.offset !== undefined
+                ? Math.max(parseInt(req.query.offset, 10) || 0, 0)
+                : (page - 1) * limit;
+
             let query = '';
             let params = [];
 
@@ -185,12 +200,7 @@ const productController = {
                         COALESCE(bs.low_stock_threshold, p.low_stock_threshold, 5) as low_stock_threshold,
                         COALESCE(bs.quantity, p.quantity, 0) as branch_stock,
                         b.name as branch_name,
-                        bs.branch_id,
-                        COALESCE(
-                            (SELECT bp.supplier_name FROM business_purchases bp JOIN business_purchase_items bpi ON bp.id = bpi.purchase_id WHERE (bpi.product_id = p.id OR (bpi.sku IS NOT NULL AND bpi.sku != '' AND bpi.sku = p.sku) OR bpi.product_name = p.name) AND bp.supplier_name IS NOT NULL AND bp.supplier_name != '' ORDER BY bp.id DESC LIMIT 1),
-                            (SELECT COALESCE(company, name) FROM business_suppliers WHERE user_id = p.user_id LIMIT 1),
-                            'Standard Procurement Ltd'
-                        ) AS supplier_name
+                        bs.branch_id
                     FROM business_products p
                     LEFT JOIN branch_stock bs ON bs.product_id = p.id AND bs.branch_id = ?
                     LEFT JOIN branches b ON b.id = ?
@@ -199,13 +209,7 @@ const productController = {
                 params.push(branchId, branchId, req.user.id);
             } else {
                 query = `
-                    SELECT 
-                        p.*,
-                        COALESCE(
-                            (SELECT bp.supplier_name FROM business_purchases bp JOIN business_purchase_items bpi ON bp.id = bpi.purchase_id WHERE (bpi.product_id = p.id OR (bpi.sku IS NOT NULL AND bpi.sku != '' AND bpi.sku = p.sku) OR bpi.product_name = p.name) AND bp.supplier_name IS NOT NULL AND bp.supplier_name != '' ORDER BY bp.id DESC LIMIT 1),
-                            (SELECT COALESCE(company, name) FROM business_suppliers WHERE user_id = p.user_id LIMIT 1),
-                            'Standard Procurement Ltd'
-                        ) AS supplier_name
+                    SELECT p.*
                     FROM business_products p 
                     WHERE p.user_id = ?
                 `;
@@ -253,13 +257,14 @@ const productController = {
                 params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
             }
 
-            query += ` ORDER BY p.name ASC`;
+            query += ` ORDER BY p.id DESC LIMIT ? OFFSET ?`;
+            params.push(limit, offset);
             try {
                 const products = await db.prepare(query).all(...params);
                 return sendSuccess(res, products, 'Products retrieved successfully');
             } catch (enrichedErr) {
                 console.warn('[Product Controller] Enriched getProducts query failed, falling back to base query:', enrichedErr.message);
-                const fallbackProducts = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY name ASC').all(req.user.id);
+                const fallbackProducts = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(req.user.id, limit, offset);
                 return sendSuccess(res, fallbackProducts, 'Products retrieved successfully');
             }
         } catch (error) {
@@ -625,6 +630,8 @@ const productController = {
             const products = await db.prepare(`
                 SELECT * FROM business_products
                 WHERE user_id = ? AND (name LIKE ? OR sku LIKE ? OR barcode LIKE ?)
+                ORDER BY id DESC
+                LIMIT 100
             `).all(req.user.id, wildcard, wildcard, wildcard);
             return sendSuccess(res, products, 'Products matched successfully');
         } catch (error) {

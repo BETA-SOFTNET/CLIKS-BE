@@ -633,11 +633,111 @@ const staffController = {
 
     // Import / Export
     importStaff: async (req, res) => {
-        return sendSuccess(res, null, 'Staff imported successfully');
+        const rawList = req.body?.staff || req.body?.employees || req.body?.data || (Array.isArray(req.body) ? req.body : null);
+        if (!rawList || !Array.isArray(rawList) || rawList.length === 0) {
+            return sendError(res, 'Staff array is required', 400);
+        }
+
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toNullableNum = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            const n = Number(val);
+            return Number.isNaN(n) ? null : n;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+        const toJsonOrStr = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            return typeof val === 'string' ? val : JSON.stringify(val);
+        };
+
+        try {
+            await initColumns();
+            const now = new Date().toISOString();
+
+            const importTx = db.transaction(async () => {
+                const insertStmt = db.prepare(`
+                    INSERT INTO employees (
+                        user_id, name, role, email, phone, salary, status, hire_date,
+                        department, designation, emergency_contact, bank_details, address,
+                        shift, notes, salary_structure, roles, permissions, profile_photo,
+                        documents, salary_type, performance_rating, target_score, leave_balance,
+                        deduct_tds, monthly_leave_quota, annual_bonus, annual_bonus_pct,
+                        weekly_off, esi_number, employee_code, city, state, pincode,
+                        pan_number, pf_number, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
+
+                for (let idx = 0; idx < rawList.length; idx++) {
+                    const item = rawList[idx];
+                    const name = toStr(item.name);
+                    if (!name) {
+                        throw new Error('Staff name is required for all imported employees');
+                    }
+                    const empCode = toStr(item.employee_code, `EMP-${Date.now().toString().slice(-4)}${idx + 1}`);
+
+                    await insertStmt.run(
+                        req.user.id,
+                        name,
+                        toStr(item.role || item.designation, 'Staff'),
+                        toStr(item.email, null),
+                        toStr(item.phone, null),
+                        toNum(item.salary, 0),
+                        toStr(item.status, 'active'),
+                        toStr(item.hire_date, now.slice(0, 10)),
+                        toStr(item.department, null),
+                        toStr(item.designation || item.role, null),
+                        toJsonOrStr(item.emergency_contact),
+                        toJsonOrStr(item.bank_details),
+                        toStr(item.address, null),
+                        toStr(item.shift, 'General (9AM - 6PM)'),
+                        toStr(item.notes, null),
+                        toJsonOrStr(item.salary_structure),
+                        toJsonOrStr(item.roles),
+                        toJsonOrStr(item.permissions),
+                        toStr(item.profile_photo, null),
+                        toJsonOrStr(item.documents),
+                        toStr(item.salary_type, 'Monthly'),
+                        toStr(item.performance_rating, null),
+                        toStr(item.target_score, null),
+                        toStr(item.leave_balance, null),
+                        toStr(item.deduct_tds, null),
+                        toStr(item.monthly_leave_quota, null),
+                        toStr(item.annual_bonus, null),
+                        toNullableNum(item.annual_bonus_pct),
+                        toStr(item.weekly_off, null),
+                        toStr(item.esi_number, null),
+                        empCode,
+                        toStr(item.city, null),
+                        toStr(item.state, null),
+                        toStr(item.pincode, null),
+                        toStr(item.pan_number, null),
+                        toStr(item.pf_number, null),
+                        toStr(item.created_at, now),
+                        now
+                    );
+                }
+                return rawList.length;
+            });
+
+            const count = await importTx();
+            return sendSuccess(res, { count }, `${count} staff employee(s) imported successfully`);
+        } catch (error) {
+            console.error('[Staff Controller] Error importing staff:', error);
+            return sendError(res, error.message || 'Failed to import staff', 500);
+        }
     },
     exportStaff: async (req, res) => {
         try {
-            const staff = await db.prepare('SELECT * FROM employees WHERE user_id = ?').all(req.user.id);
+            await initColumns();
+            const staff = await db.prepare('SELECT * FROM employees WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
             return sendSuccess(res, staff, 'Staff exported successfully');
         } catch (error) {
             return sendError(res, 'Export failed', 500);

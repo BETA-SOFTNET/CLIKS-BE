@@ -844,6 +844,16 @@ const customerController = {
         }
     },
 
+    exportCustomers: async (req, res) => {
+        try {
+            const list = await db.prepare('SELECT * FROM business_customers WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
+            return sendSuccess(res, list, 'Customers exported successfully');
+        } catch (error) {
+            console.error('[Customer Controller] Error exporting customers:', error);
+            return sendError(res, 'Failed to export customers', 500);
+        }
+    },
+
     importCustomers: async (req, res) => {
         try {
             const { customers } = req.body;
@@ -852,44 +862,127 @@ const customerController = {
                 return sendError(res, 'Customers list is required for bulk import', 400);
             }
 
+            const toNum = (val, fallback = 0) => {
+                if (val === undefined || val === null || val === '') return fallback;
+                const n = Number(val);
+                return Number.isNaN(n) ? fallback : n;
+            };
+            const toNullableInt = (val) => {
+                if (val === undefined || val === null || val === '') return null;
+                const n = parseInt(val, 10);
+                return Number.isNaN(n) ? null : n;
+            };
+            const toStr = (val, fallback = null) => {
+                if (val === undefined || val === null) return fallback;
+                const s = String(val).trim();
+                return s === '' ? fallback : s;
+            };
+            const toBoolInt = (val, fallback = 1) => {
+                if (val === undefined || val === null || val === '') return fallback;
+                if (val === true || val === 1 || val === '1') return 1;
+                const s = String(val).trim().toLowerCase();
+                if (s === 'false' || s === 'no' || s === '0') return 0;
+                if (s === 'true' || s === 'yes' || s === '1') return 1;
+                return fallback;
+            };
+
             const userId = req.user.id;
             const now = new Date().toISOString();
 
-            // Self-healing column checks
+            // Self-healing column checks for all extended customer columns
             const alters = [
                 'ALTER TABLE business_customers ADD COLUMN phone_number TEXT',
                 'ALTER TABLE business_customers ADD COLUMN pan_number TEXT',
                 'ALTER TABLE business_customers ADD COLUMN billing_address TEXT',
                 'ALTER TABLE business_customers ADD COLUMN alternate_phone TEXT',
-                'ALTER TABLE business_customers ADD COLUMN current_balance REAL DEFAULT 0'
+                'ALTER TABLE business_customers ADD COLUMN current_balance REAL DEFAULT 0',
+                'ALTER TABLE business_customers ADD COLUMN store_credit REAL DEFAULT 0',
+                'ALTER TABLE business_customers ADD COLUMN branch_id INTEGER',
+                'ALTER TABLE business_customers ADD COLUMN branch_name TEXT'
             ];
             for (const sql of alters) {
                 try { await db.prepare(sql).run(); } catch (e) {}
             }
 
-            let insertedCount = 0;
-            for (const item of list) {
-                const name = item.name || item.customer_name || item.company || 'Imported Customer';
-                const email = item.email || null;
-                const phone = item.phone || item.phone_number || item.mobile || null;
-                const company = item.company || item.business_name || null;
-                const gstin = item.gstin || null;
-                const city = item.city || null;
-                const state = item.state || null;
-                const opening_balance = parseFloat(item.opening_balance || item.balance || item.outstanding_balance || 0) || 0;
-                const loyalty_points = parseInt(item.loyalty_points || item.points || 0) || 0;
-                const customer_code = item.customer_code || `CUST-${Date.now().toString().slice(-4)}${Math.floor(Math.random()*100)}`;
-
-                await db.prepare(`
+            const importTx = db.transaction(async () => {
+                const insertStmt = db.prepare(`
                     INSERT INTO business_customers (
-                        user_id, name, email, phone, phone_number, company, business_name, gstin, city, state, opening_balance, loyalty_points, status, customer_code, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)
-                `).run(
-                    userId, name, email, phone, phone, company, company, gstin, city, state, opening_balance, loyalty_points, customer_code, now, now
-                );
-                insertedCount++;
-            }
+                        user_id, name, email, phone, phone_number, alternate_phone,
+                        company, business_name, contact_person, website, customer_type,
+                        status, notes, gstin, tax_type, pan, pan_number, place_of_supply,
+                        address, billing_address, shipping_address, city, state, pincode, country,
+                        opening_balance, outstanding_balance, current_balance, total_spent,
+                        credit_limit, store_credit, loyalty_points, due_days,
+                        preferred_contact, reminder_enabled, branch_id, branch_name,
+                        customer_code, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
 
+                for (let idx = 0; idx < list.length; idx++) {
+                    const item = list[idx];
+                    const name = toStr(item.name || item.customer_name || item.company, 'Imported Customer');
+                    const email = toStr(item.email, null);
+                    const phone = toStr(item.phone || item.phone_number || item.mobile, null);
+                    const phoneNumber = toStr(item.phone_number || item.phone || item.mobile, null);
+                    const company = toStr(item.company || item.business_name, null);
+                    const businessName = toStr(item.business_name || item.company, null);
+                    const panVal = toStr(item.pan || item.pan_number, null);
+                    const panNumber = toStr(item.pan_number || item.pan, null);
+                    const addressVal = toStr(item.address || item.billing_address, null);
+                    const billingAddress = toStr(item.billing_address || item.address, null);
+                    const openingBalance = toNum(item.opening_balance ?? item.balance ?? item.outstanding_balance, 0);
+                    const outstandingBalance = toNum(item.outstanding_balance ?? item.current_balance ?? item.opening_balance, openingBalance);
+                    const currentBalance = toNum(item.current_balance ?? item.outstanding_balance ?? item.opening_balance, outstandingBalance);
+                    const loyaltyPoints = parseInt(item.loyalty_points ?? item.points ?? 0, 10) || 0;
+                    const customerCode = toStr(item.customer_code, `CUST-${Date.now().toString().slice(-4)}${idx}${Math.floor(Math.random() * 100)}`);
+
+                    await insertStmt.run(
+                        userId,
+                        name,
+                        email,
+                        phone,
+                        phoneNumber,
+                        toStr(item.alternate_phone, null),
+                        company,
+                        businessName,
+                        toStr(item.contact_person, null),
+                        toStr(item.website, null),
+                        toStr(item.customer_type, 'wholesale'),
+                        toStr(item.status, 'Active'),
+                        toStr(item.notes, null),
+                        toStr(item.gstin, null),
+                        toStr(item.tax_type, 'Unregistered'),
+                        panVal,
+                        panNumber,
+                        toStr(item.place_of_supply, null),
+                        addressVal,
+                        billingAddress,
+                        toStr(item.shipping_address, null),
+                        toStr(item.city, null),
+                        toStr(item.state, null),
+                        toStr(item.pincode, null),
+                        toStr(item.country, 'India'),
+                        openingBalance,
+                        outstandingBalance,
+                        currentBalance,
+                        toNum(item.total_spent, 0),
+                        toNum(item.credit_limit, 0),
+                        toNum(item.store_credit, 0),
+                        loyaltyPoints,
+                        toNum(item.due_days, 30),
+                        toStr(item.preferred_contact, 'email'),
+                        toBoolInt(item.reminder_enabled, 1),
+                        toNullableInt(item.branch_id),
+                        toStr(item.branch_name, null),
+                        customerCode,
+                        toStr(item.created_at, now),
+                        now
+                    );
+                }
+                return list.length;
+            });
+
+            const insertedCount = await importTx();
             return sendSuccess(res, { count: insertedCount }, `${insertedCount} customer(s) imported successfully`);
         } catch (error) {
             console.error('[Customer Controller] Error importing customers:', error);

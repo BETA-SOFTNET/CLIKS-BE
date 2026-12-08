@@ -4,6 +4,34 @@ const { STANDARD_UNITS } = require('../utils/unitConversion');
 const { getEffectiveBranchId } = require('../utils/branchHelper');
 const { generateEan13FromId, generateUniqueEan13Barcode, backfillMissingBarcodes } = require('../utils/barcodeGenerator');
 
+let productQueryColsEnsured = false;
+const ensureProductQueryColumns = async () => {
+    if (productQueryColsEnsured) return;
+    const alters = [
+        'ALTER TABLE business_purchase_items ADD COLUMN product_id INTEGER',
+        'ALTER TABLE business_purchase_items ADD COLUMN sku TEXT',
+        "ALTER TABLE business_products ADD COLUMN item_role TEXT DEFAULT 'standard'",
+        'ALTER TABLE business_products ADD COLUMN group_id INTEGER',
+        'ALTER TABLE business_products ADD COLUMN subgroup_id INTEGER',
+        "ALTER TABLE business_products ADD COLUMN stock_status TEXT DEFAULT 'In Stock'",
+        'ALTER TABLE business_products ADD COLUMN hsn_code TEXT',
+        'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5'
+    ];
+    for (const sql of alters) {
+        try { await db.prepare(sql).run(); } catch (_) {}
+    }
+    const indexes = [
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_id ON business_products (user_id, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_name ON business_products (user_id, name)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_sku ON business_products (user_id, sku)',
+        'CREATE INDEX IF NOT EXISTS idx_bp_user_barcode ON business_products (user_id, barcode)'
+    ];
+    for (const idxSql of indexes) {
+        try { await db.prepare(idxSql).run(); } catch (_) {}
+    }
+    productQueryColsEnsured = true;
+};
+
 const productController = {
     // 1. Create Product
     createProduct: async (req, res) => {
@@ -149,11 +177,18 @@ const productController = {
         }
     },
 
-    // 2. Get Products with dynamic Filters
+    // 2. Get Products with dynamic Filters (paginated for large catalogs)
     getProducts: async (req, res) => {
         const { search, category, status, stock_status, warehouse_id, item_role, group_id, subgroup_id } = req.query;
         try {
+            await ensureProductQueryColumns();
             const branchId = getEffectiveBranchId(req);
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 5000);
+            const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+            const offset = req.query.offset !== undefined
+                ? Math.max(parseInt(req.query.offset, 10) || 0, 0)
+                : (page - 1) * limit;
+
             let query = '';
             let params = [];
 
@@ -165,12 +200,7 @@ const productController = {
                         COALESCE(bs.low_stock_threshold, p.low_stock_threshold, 5) as low_stock_threshold,
                         COALESCE(bs.quantity, p.quantity, 0) as branch_stock,
                         b.name as branch_name,
-                        bs.branch_id,
-                        COALESCE(
-                            (SELECT bp.supplier_name FROM business_purchases bp JOIN business_purchase_items bpi ON bp.id = bpi.purchase_id WHERE (bpi.product_id = p.id OR (bpi.sku IS NOT NULL AND bpi.sku != '' AND bpi.sku = p.sku) OR bpi.product_name = p.name) AND bp.supplier_name IS NOT NULL AND bp.supplier_name != '' ORDER BY bp.id DESC LIMIT 1),
-                            (SELECT COALESCE(company, name) FROM business_suppliers WHERE user_id = p.user_id LIMIT 1),
-                            'Standard Procurement Ltd'
-                        ) AS supplier_name
+                        bs.branch_id
                     FROM business_products p
                     LEFT JOIN branch_stock bs ON bs.product_id = p.id AND bs.branch_id = ?
                     LEFT JOIN branches b ON b.id = ?
@@ -179,13 +209,7 @@ const productController = {
                 params.push(branchId, branchId, req.user.id);
             } else {
                 query = `
-                    SELECT 
-                        p.*,
-                        COALESCE(
-                            (SELECT bp.supplier_name FROM business_purchases bp JOIN business_purchase_items bpi ON bp.id = bpi.purchase_id WHERE (bpi.product_id = p.id OR (bpi.sku IS NOT NULL AND bpi.sku != '' AND bpi.sku = p.sku) OR bpi.product_name = p.name) AND bp.supplier_name IS NOT NULL AND bp.supplier_name != '' ORDER BY bp.id DESC LIMIT 1),
-                            (SELECT COALESCE(company, name) FROM business_suppliers WHERE user_id = p.user_id LIMIT 1),
-                            'Standard Procurement Ltd'
-                        ) AS supplier_name
+                    SELECT p.*
                     FROM business_products p 
                     WHERE p.user_id = ?
                 `;
@@ -233,9 +257,16 @@ const productController = {
                 params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
             }
 
-            query += ` ORDER BY p.name ASC`;
-            const products = await db.prepare(query).all(...params);
-            return sendSuccess(res, products, 'Products retrieved successfully');
+            query += ` ORDER BY p.id DESC LIMIT ? OFFSET ?`;
+            params.push(limit, offset);
+            try {
+                const products = await db.prepare(query).all(...params);
+                return sendSuccess(res, products, 'Products retrieved successfully');
+            } catch (enrichedErr) {
+                console.warn('[Product Controller] Enriched getProducts query failed, falling back to base query:', enrichedErr.message);
+                const fallbackProducts = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(req.user.id, limit, offset);
+                return sendSuccess(res, fallbackProducts, 'Products retrieved successfully');
+            }
         } catch (error) {
             console.error('[Product Controller] Error fetching products:', error);
             return sendError(res, 'Failed to retrieve products', 500);
@@ -246,6 +277,7 @@ const productController = {
     getProductById: async (req, res) => {
         const { id } = req.params;
         try {
+            await ensureProductQueryColumns();
             const product = await db.prepare(`
                 SELECT 
                     p.*,
@@ -598,6 +630,8 @@ const productController = {
             const products = await db.prepare(`
                 SELECT * FROM business_products
                 WHERE user_id = ? AND (name LIKE ? OR sku LIKE ? OR barcode LIKE ?)
+                ORDER BY id DESC
+                LIMIT 100
             `).all(req.user.id, wildcard, wildcard, wildcard);
             return sendSuccess(res, products, 'Products matched successfully');
         } catch (error) {
@@ -1381,39 +1415,145 @@ const productController = {
             return sendError(res, 'Products array is required', 400);
         }
 
+        const toNum = (val, fallback = 0) => {
+            if (val === undefined || val === null || val === '') return fallback;
+            const n = Number(val);
+            return Number.isNaN(n) ? fallback : n;
+        };
+        const toNullableNum = (val) => {
+            if (val === undefined || val === null || val === '') return null;
+            const n = Number(val);
+            return Number.isNaN(n) ? null : n;
+        };
+        const toBoolInt = (val) => {
+            if (val === true || val === 1 || val === '1') return 1;
+            const s = String(val || '').trim().toLowerCase();
+            return (s === 'true' || s === 'yes' || s === '1') ? 1 : 0;
+        };
+        const toStr = (val, fallback = null) => {
+            if (val === undefined || val === null) return fallback;
+            const s = String(val).trim();
+            return s === '' ? fallback : s;
+        };
+
+        // Ensure extended columns exist on legacy SQLite schemas before transaction
+        const extraCols = [
+            'display_name TEXT', 'short_name TEXT', 'wholesale_price REAL DEFAULT 0',
+            'dealer_price REAL DEFAULT 0', 'mrp REAL DEFAULT 0', 'discount_percentage REAL DEFAULT 0',
+            'discount REAL DEFAULT 0', "tax_type TEXT DEFAULT 'inclusive'", "primary_unit TEXT DEFAULT 'pcs'",
+            "secondary_unit TEXT DEFAULT 'box'", 'conversion_rate REAL DEFAULT 1', 'rack_location TEXT',
+            'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL'
+        ];
+        for (const col of extraCols) {
+            try { await db.prepare(`ALTER TABLE business_products ADD COLUMN ${col}`).run(); } catch (_) {}
+        }
+
         try {
             const now = new Date().toISOString();
             const importTx = db.transaction(async () => {
                 const insertStmt = db.prepare(`
                     INSERT INTO business_products (
-                        user_id, name, sku, category, status, stock_status, quantity, low_stock_threshold,
-                        purchase_price, selling_price, barcode, serial_number, batch_number, expiry_date,
-                        tax_percentage, warehouse_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'active', 'In Stock', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        user_id, name, display_name, short_name, sku, category, brand, product_type,
+                        unit, primary_unit, secondary_unit, conversion_rate, status, stock_status,
+                        quantity, low_stock_threshold, min_stock, reorder_level, damaged_stock, expired_stock,
+                        purchase_price, selling_price, wholesale_price, dealer_price, mrp,
+                        discount_percentage, discount, barcode, serial_number, batch_number, expiry_date,
+                        tax_percentage, gst_percentage, tax_type, warehouse_id, warehouse, hsn_code,
+                        has_warranty, warranty_period, is_perishable, rack_number, rack_location,
+                        shelf_number, bin_number, zone, item_role, group_id, subgroup_id,
+                        is_group_product, is_weighted, raw_materials, image_url, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `);
 
                 for (const item of products) {
-                    if (!item.name) {
+                    const productName = toStr(item.name);
+                    if (!productName) {
                         throw new Error('Product name is required for all imported products');
                     }
-                    await insertStmt.run(
+
+                    const rawTax = item.tax_percentage !== undefined && item.tax_percentage !== '' ? item.tax_percentage : item.gst_percentage;
+                    const resolvedTax = toNum(rawTax, 18);
+                    const resolvedGst = toNum(item.gst_percentage !== undefined && item.gst_percentage !== '' ? item.gst_percentage : rawTax, resolvedTax);
+                    const resolvedDiscount = toNum(item.discount_percentage !== undefined && item.discount_percentage !== '' ? item.discount_percentage : item.discount, 0);
+                    const resolvedUnit = toStr(item.unit, toStr(item.primary_unit, 'PCS'));
+                    const resolvedPrimaryUnit = toStr(item.primary_unit, resolvedUnit.toLowerCase());
+                    const resolvedWarehouseId = toStr(item.warehouse_id, toStr(item.warehouse, 'Main Godown'));
+                    const resolvedWarehouse = toStr(item.warehouse, resolvedWarehouseId);
+                    const resolvedRackNumber = toStr(item.rack_number, toStr(item.rack_location, null));
+                    const resolvedRackLocation = toStr(item.rack_location, resolvedRackNumber);
+                    const rawHasWarranty = String(item.has_warranty || 'No').trim().toLowerCase();
+                    const finalHasWarranty = (rawHasWarranty === 'yes' || rawHasWarranty === 'true' || rawHasWarranty === '1') ? 'Yes' : 'No';
+                    const rawMaterialsVal = item.raw_materials !== undefined && item.raw_materials !== null && item.raw_materials !== ''
+                        ? (typeof item.raw_materials === 'string' ? item.raw_materials : JSON.stringify(item.raw_materials))
+                        : null;
+                    const qty = toNum(item.quantity, 0);
+                    const lowStockThreshold = toNum(item.low_stock_threshold, 5);
+                    const resolvedStockStatus = toStr(item.stock_status, qty <= lowStockThreshold ? 'Low Stock' : 'In Stock');
+                    const providedBarcode = toStr(item.barcode, null);
+
+                    const info = await insertStmt.run(
                         req.user.id,
-                        item.name,
-                        item.sku || null,
-                        item.category || null,
-                        item.quantity || 0,
-                        item.low_stock_threshold || 5,
-                        item.purchase_price || 0,
-                        item.selling_price || 0,
-                        item.barcode || null,
-                        item.serial_number || null,
-                        item.batch_number || null,
-                        item.expiry_date || null,
-                        (item.tax_percentage !== undefined && item.tax_percentage !== null && item.tax_percentage !== '' && !isNaN(Number(item.tax_percentage))) ? Number(item.tax_percentage) : 18,
-                        item.warehouse_id || 'Main Godown',
-                        now,
+                        productName,
+                        toStr(item.display_name, toStr(item.short_name, null)),
+                        toStr(item.short_name, toStr(item.display_name, null)),
+                        toStr(item.sku, null),
+                        toStr(item.category, null),
+                        toStr(item.brand, null),
+                        toStr(item.product_type, 'product'),
+                        resolvedUnit,
+                        resolvedPrimaryUnit,
+                        toStr(item.secondary_unit, 'box'),
+                        toNum(item.conversion_rate, 1),
+                        toStr(item.status, 'active'),
+                        resolvedStockStatus,
+                        qty,
+                        lowStockThreshold,
+                        toNullableNum(item.min_stock),
+                        toNullableNum(item.reorder_level),
+                        toNum(item.damaged_stock, 0),
+                        toNum(item.expired_stock, 0),
+                        toNum(item.purchase_price, 0),
+                        toNum(item.selling_price, 0),
+                        toNum(item.wholesale_price, 0),
+                        toNum(item.dealer_price, 0),
+                        toNum(item.mrp, 0),
+                        resolvedDiscount,
+                        toNum(item.discount, resolvedDiscount),
+                        providedBarcode,
+                        toStr(item.serial_number, null),
+                        toStr(item.batch_number, null),
+                        toStr(item.expiry_date, null),
+                        resolvedTax,
+                        resolvedGst,
+                        toStr(item.tax_type, 'inclusive'),
+                        resolvedWarehouseId,
+                        resolvedWarehouse,
+                        toStr(item.hsn_code, null),
+                        finalHasWarranty,
+                        finalHasWarranty === 'Yes' ? toStr(item.warranty_period, null) : null,
+                        toBoolInt(item.is_perishable),
+                        resolvedRackNumber,
+                        resolvedRackLocation,
+                        toStr(item.shelf_number, null),
+                        toStr(item.bin_number, null),
+                        toStr(item.zone, null),
+                        toStr(item.item_role, 'standard'),
+                        toNullableNum(item.group_id),
+                        toNullableNum(item.subgroup_id),
+                        toBoolInt(item.is_group_product),
+                        toBoolInt(item.is_weighted),
+                        rawMaterialsVal,
+                        toStr(item.image_url, null),
+                        toStr(item.created_at, now),
                         now
                     );
+
+                    if (!providedBarcode && info && info.lastInsertRowid) {
+                        const generatedBarcode = generateEan13FromId(info.lastInsertRowid, req.user.id);
+                        try {
+                            await db.prepare('UPDATE business_products SET barcode = ? WHERE id = ?').run(generatedBarcode, info.lastInsertRowid);
+                        } catch (_) {}
+                    }
                 }
                 return products.length;
             });
@@ -1428,7 +1568,7 @@ const productController = {
 
     exportProducts: async (req, res) => {
         try {
-            const list = await db.prepare('SELECT * FROM business_products WHERE user_id = ?').all(req.user.id);
+            const list = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
             return sendSuccess(res, list, 'Products exported successfully');
         } catch (error) {
             return sendError(res, 'Failed to export products', 500);

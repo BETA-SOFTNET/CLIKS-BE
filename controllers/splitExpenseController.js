@@ -58,9 +58,9 @@ const getSplitExpenses = async (req, res) => {
     for (const ticket of tickets) {
       let creatorUser = null;
       try {
-        creatorUser = await db.prepare("SELECT name, username, email FROM users WHERE id = ?").get(ticket.user_id);
+        creatorUser = await db.prepare("SELECT username, business_name, email FROM users WHERE id = ?").get(ticket.user_id);
       } catch (e) {}
-      const creatorRealName = creatorUser?.username || creatorUser?.name || creatorUser?.email?.split('@')[0] || 'Admin';
+      const creatorRealName = creatorUser?.username || creatorUser?.business_name || creatorUser?.email?.split('@')[0] || 'Admin';
       const creatorRealEmail = (creatorUser?.email || '').toLowerCase();
       ticket.creator_name = creatorRealName;
       ticket.creator_email = creatorRealEmail;
@@ -489,6 +489,17 @@ const updateMemberRole = async (req, res) => {
     const ticket = await db.prepare("SELECT * FROM split_tickets WHERE id = ?").get(ticketId);
     if (!ticket) return sendError(res, 'Split ticket not found', 404, 'NOT_FOUND');
 
+    let creatorUser = null;
+    try {
+      creatorUser = await db.prepare("SELECT username, business_name, email FROM users WHERE id = ?").get(ticket.user_id);
+    } catch (e) {}
+    const creatorRealName = creatorUser?.username || creatorUser?.business_name || creatorUser?.email?.split('@')[0] || 'Admin';
+    const creatorRealEmail = (creatorUser?.email || '').toLowerCase();
+
+    if (creatorRealEmail && email.toLowerCase().trim() === creatorRealEmail) {
+      return sendError(res, 'The split creator cannot be demoted from Admin.', 400, 'CANNOT_DEMOTE_CREATOR');
+    }
+
     let participants = [];
     try { participants = JSON.parse(ticket.participants || '[]'); } catch (e) {}
 
@@ -534,6 +545,8 @@ const updateMemberRole = async (req, res) => {
 
     const updated = await db.prepare("SELECT * FROM split_tickets WHERE id = ?").get(ticketId);
     updated.participants = JSON.parse(updated.participants || '[]');
+    updated.creator_name = creatorRealName;
+    updated.creator_email = creatorRealEmail;
     updated.currencySymbol = updated.currency_symbol;
     delete updated.currency_symbol;
 

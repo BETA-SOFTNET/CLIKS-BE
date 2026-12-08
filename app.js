@@ -39,6 +39,8 @@ app.use(helmet({
 const allowedOrigins = [
   'https://cliksbusiness.com',
   'https://www.cliksbusiness.com',
+  'https://test.cliksbusiness.com',
+  'https://api-test.cliksbusiness.com',
   'https://cliks.beta-softnet.com',
   'http://localhost:3000',
   'http://localhost:5173',
@@ -49,7 +51,9 @@ const allowedOrigins = [
   'https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/',
   'https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io',
   'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io/',
-  'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io'
+  'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io',
+  'https://test.cliksbusiness.com',
+  'https://test.cliksbusiness.com/'
 ];
 
 const corsOptions = {
@@ -105,7 +109,8 @@ const sanitizer = require('./middleware/sanitizer');
 app.use(sanitizer);
 
 // ── Body Parsing ──────────────────────────────────────────────────────────────
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));
 app.use('/api/v1/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));
 app.use('/api/uploads', express.static(path.join(__dirname, 'uploads'), { fallthrough: false }));
@@ -165,6 +170,21 @@ app.get('/api/v1/health', (req, res) =>
 
 app.get(['/test', '/api/test', '/api/v1/test', '/ping', '/api/v1/accounting/test', '/accounting/test'], (req, res) =>
   res.json({ success: true, message: 'successfully working', timestamp: new Date().toISOString() })
+);
+
+app.get(['/cicd-check', '/api/cicd-check'], (req, res) =>
+  res.json({
+    success: true,
+    message: 'CI/CD deployment is working',
+    data: {
+      status: 'ok',
+      service: 'CLIKS-BE',
+      environment: process.env.NODE_ENV || 'development',
+      commit: process.env.COOLIFY_COMMIT_SHA || process.env.GIT_COMMIT || process.env.COMMIT_SHA || null,
+      uptime_seconds: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString()
+    }
+  })
 );
 
 

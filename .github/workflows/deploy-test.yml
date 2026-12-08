@@ -1,0 +1,18 @@
+name: Deploy CLIKS-BE to Test (Coolify)
+
+on:
+  push:
+    branches:
+      - test   # change to your test/dev branch name
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger Coolify deployment for BE (test)
+        run: |
+          curl --fail --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer ${{ secrets.TEST_BE_COOLIFY_TOKEN }}" \
+            "${{ secrets.TEST_BE_COOLIFY_URL }}/api/v1/deploy?uuid=${{ secrets.TEST_BE_COOLIFY_UUID }}&force=false"

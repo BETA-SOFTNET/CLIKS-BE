@@ -14,6 +14,7 @@ router.post('/invitations/:id/accept', caController.acceptInvitation);
 router.delete('/invitations/:id', caController.revokeInvitation);
 
 // Practice Workspace Management Endpoints
+router.get('/lookup-user', caController.lookupUserByEmail);
 router.get('/clients', caController.getClients);
 router.post('/clients', caController.addClient);
 router.get('/clients/:id/documents', caController.getClientDocuments);
@@ -78,6 +79,7 @@ router.post('/documents/files', caController.addFile);
 router.delete('/documents/files/:id', caController.deleteFile);
 
 // Teams & Team Requests System
+router.get('/team-permissions', caController.getTeamPermissions);
 router.get('/team-members', caController.getTeamMembers);
 router.delete('/team-members/:id', caController.removeTeamMember);
 router.get('/team-requests', caController.getTeamRequests);

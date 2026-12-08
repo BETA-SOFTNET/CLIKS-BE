@@ -56,6 +56,7 @@ const ensureLoyaltyColumns = async () => {
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 1',
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_allow_credit INTEGER DEFAULT 1',
     "ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_config TEXT DEFAULT '{}'",
+    'ALTER TABLE business_loyalty_settings ADD COLUMN pos_show_images INTEGER DEFAULT 1',
     'ALTER TABLE business_loyalty_settings ADD COLUMN point_value_currency REAL DEFAULT 1.0',
     'ALTER TABLE business_loyalty_settings ADD COLUMN min_order_spend REAL DEFAULT 0.0',
     'ALTER TABLE business_loyalty_settings ADD COLUMN min_points_to_redeem INTEGER DEFAULT 10',
@@ -186,12 +187,21 @@ const getProgramSettings = async (req, res) => {
       printShowPointsEarned: row.print_show_points_earned !== undefined ? Boolean(row.print_show_points_earned) : true,
       smsNotificationsEnabled: Boolean(row.sms_notifications_enabled),
       printShowCredit: Boolean(row.print_show_credit),
-      printShowGst: row.print_show_gst !== undefined ? Boolean(row.print_show_gst) : true,
+      print_show_credit: Boolean(row.print_show_credit),
+      printShowGst: row.print_show_gst !== undefined && row.print_show_gst !== null ? Boolean(row.print_show_gst) : true,
+      print_show_gst: row.print_show_gst !== undefined && row.print_show_gst !== null ? Boolean(row.print_show_gst) : true,
       receiptPrinterSize: row.receipt_printer_size || '3inch',
+      receipt_printer_size: row.receipt_printer_size || '3inch',
       posKioskPin: row.pos_kiosk_pin || '1234',
-      posKioskEnabled: row.pos_kiosk_enabled !== undefined ? Boolean(row.pos_kiosk_enabled) : true,
-      posAllowCredit: row.pos_allow_credit !== undefined ? Boolean(row.pos_allow_credit) : true,
+      pos_kiosk_pin: row.pos_kiosk_pin || '1234',
+      posKioskEnabled: row.pos_kiosk_enabled !== undefined && row.pos_kiosk_enabled !== null ? Boolean(row.pos_kiosk_enabled) : true,
+      pos_kiosk_enabled: row.pos_kiosk_enabled !== undefined && row.pos_kiosk_enabled !== null ? Boolean(row.pos_kiosk_enabled) : true,
+      posAllowCredit: row.pos_allow_credit !== undefined && row.pos_allow_credit !== null ? Boolean(row.pos_allow_credit) : true,
+      pos_allow_credit: row.pos_allow_credit !== undefined && row.pos_allow_credit !== null ? Boolean(row.pos_allow_credit) : true,
+      posShowImages: row.pos_show_images !== undefined && row.pos_show_images !== null ? Boolean(row.pos_show_images) : true,
+      pos_show_images: row.pos_show_images !== undefined && row.pos_show_images !== null ? Boolean(row.pos_show_images) : true,
       posKioskConfig: parsedKioskConfig,
+      pos_kiosk_config: parsedKioskConfig,
       updatedAt: row.updated_at
     }, 'Loyalty program settings fetched');
   } catch (error) {
@@ -246,6 +256,28 @@ const updateProgramSettings = async (req, res) => {
     const printLoyaltyVal = (body.printShowLoyalty !== undefined || body.print_show_loyalty !== undefined)
       ? ((body.printShowLoyalty ?? body.print_show_loyalty) ? 1 : 0)
       : (existing?.print_show_loyalty || 0);
+    const printCreditVal = (body.printShowCredit !== undefined || body.print_show_credit !== undefined)
+      ? ((body.printShowCredit ?? body.print_show_credit) ? 1 : 0)
+      : (existing?.print_show_credit || 0);
+    const printGstVal = (body.printShowGst !== undefined || body.print_show_gst !== undefined)
+      ? ((body.printShowGst ?? body.print_show_gst) ? 1 : 0)
+      : (existing?.print_show_gst !== undefined ? existing.print_show_gst : 1);
+    const printerSizeVal = body.receiptPrinterSize ?? body.receipt_printer_size ?? existing?.receipt_printer_size ?? '3inch';
+    const posKioskPinVal = body.posKioskPin ?? body.pos_kiosk_pin ?? existing?.pos_kiosk_pin ?? '1234';
+    const posKioskEnabledVal = (body.posKioskEnabled !== undefined || body.pos_kiosk_enabled !== undefined)
+      ? ((body.posKioskEnabled ?? body.pos_kiosk_enabled) ? 1 : 0)
+      : (existing?.pos_kiosk_enabled !== undefined && existing?.pos_kiosk_enabled !== null ? existing.pos_kiosk_enabled : 1);
+    const posAllowCreditVal = (body.posAllowCredit !== undefined || body.pos_allow_credit !== undefined)
+      ? ((body.posAllowCredit ?? body.pos_allow_credit) ? 1 : 0)
+      : (existing?.pos_allow_credit !== undefined && existing?.pos_allow_credit !== null ? existing.pos_allow_credit : 1);
+    const posShowImagesVal = (body.posShowImages !== undefined || body.pos_show_images !== undefined)
+      ? ((body.posShowImages ?? body.pos_show_images) ? 1 : 0)
+      : (existing?.pos_show_images !== undefined && existing?.pos_show_images !== null ? existing.pos_show_images : 1);
+    let posKioskConfigJson = existing?.pos_kiosk_config || '{}';
+    if (body.posKioskConfig !== undefined || body.pos_kiosk_config !== undefined) {
+      const rawCfg = body.posKioskConfig ?? body.pos_kiosk_config;
+      posKioskConfigJson = typeof rawCfg === 'object' ? JSON.stringify(rawCfg) : String(rawCfg);
+    }
     const printPtsEarnedVal = body.printShowPointsEarned !== undefined ? (body.printShowPointsEarned ? 1 : 0) : (existing?.print_show_points_earned !== undefined ? existing.print_show_points_earned : 1);
     const smsNotifVal = body.smsNotificationsEnabled !== undefined ? (body.smsNotificationsEnabled ? 1 : 0) : (existing?.sms_notifications_enabled || 0);
 
@@ -256,6 +288,8 @@ const updateProgramSettings = async (req, res) => {
           min_order_spend = ?, min_points_to_redeem = ?, max_claim_percent = ?, max_points_per_order = ?,
           points_expiry_months = ?, welcome_bonus_points = ?, birthday_bonus_points = ?, enable_tiers = ?,
           tier_config = ?, exclude_tax_from_points = ?, round_down_points = ?, print_show_loyalty = ?,
+          print_show_credit = ?, print_show_gst = ?, receipt_printer_size = ?, pos_kiosk_pin = ?,
+          pos_kiosk_enabled = ?, pos_allow_credit = ?, pos_show_images = ?, pos_kiosk_config = ?,
           print_show_points_earned = ?, sms_notifications_enabled = ?, updated_at = ?
         WHERE user_id = ?
       `).run(
@@ -263,6 +297,8 @@ const updateProgramSettings = async (req, res) => {
         minSpend, minRedeem, maxClaimPct, maxPtsPerOrder,
         expiryMonths, welcomeBonus, birthdayBonus, enableTiersVal,
         tierConfigJson, excludeTaxVal, roundDownVal, printLoyaltyVal,
+        printCreditVal, printGstVal, printerSizeVal, posKioskPinVal,
+        posKioskEnabledVal, posAllowCreditVal, posShowImagesVal, posKioskConfigJson,
         printPtsEarnedVal, smsNotifVal, now, userId
       );
     } else {
@@ -272,13 +308,17 @@ const updateProgramSettings = async (req, res) => {
           min_order_spend, min_points_to_redeem, max_claim_percent, max_points_per_order,
           points_expiry_months, welcome_bonus_points, birthday_bonus_points, enable_tiers,
           tier_config, exclude_tax_from_points, round_down_points, print_show_loyalty,
+          print_show_credit, print_show_gst, receipt_printer_size, pos_kiosk_pin,
+          pos_kiosk_enabled, pos_allow_credit, pos_show_images, pos_kiosk_config,
           print_show_points_earned, sms_notifications_enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         userId, enabledVal, programName, rsPerPoint, pointsPerRs, pointValue,
         minSpend, minRedeem, maxClaimPct, maxPtsPerOrder,
         expiryMonths, welcomeBonus, birthdayBonus, enableTiersVal,
         tierConfigJson, excludeTaxVal, roundDownVal, printLoyaltyVal,
+        printCreditVal, printGstVal, printerSizeVal, posKioskPinVal,
+        posKioskEnabledVal, posAllowCreditVal, posShowImagesVal, posKioskConfigJson,
         printPtsEarnedVal, smsNotifVal, now, now
       );
     }

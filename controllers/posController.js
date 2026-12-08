@@ -145,46 +145,69 @@ const posController = {
             const itemId = item.id;
             const itemName = item.name || item.description || '';
             const cleanName = itemName.toLowerCase().trim();
+            const cleanSku = (item.sku || '').toLowerCase().trim();
 
             let maxQty = null;
+            let isServiceOrUnlimited = Boolean(item.isUnlimited || item.is_unlimited || item.product_type === 'service');
 
-            // First check branch_stock if a branch is active
+            const recordQty = (val) => {
+                const parsed = parseFloat(val);
+                if (!isNaN(parsed)) {
+                    maxQty = maxQty === null ? parsed : Math.max(maxQty, parsed);
+                }
+            };
+
+            // Check branch_stock if a branch is active
             if (effectiveBranchId && itemId) {
                 try {
                     const bsRow = await db.prepare('SELECT quantity FROM branch_stock WHERE branch_id = ? AND product_id = ? AND user_id = ?').get(effectiveBranchId, itemId, userId);
-                    if (bsRow) maxQty = parseFloat(bsRow.quantity) || 0;
+                    if (bsRow && parseFloat(bsRow.quantity) > 0) {
+                        recordQty(bsRow.quantity);
+                    }
                 } catch (e) {}
             }
 
-            if (maxQty === null && itemId) {
-                if (item.source === 'products') {
-                    const prod = await db.prepare('SELECT quantity FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                    if (prod) maxQty = parseFloat(prod.quantity) || 0;
-                } else if (item.source === 'inventory') {
-                    const inv = await db.prepare('SELECT quantity FROM inventory WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                    if (inv) maxQty = parseFloat(inv.quantity) || 0;
-                } else if (item.source === 'stock') {
-                    const stk = await db.prepare('SELECT quantity FROM stock WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                    if (stk) maxQty = parseFloat(stk.quantity) || 0;
+            // Check business_products by id, name, or sku (also detect service / unlimited)
+            try {
+                let prod = null;
+                if (itemId && (!item.source || item.source === 'products')) {
+                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
                 }
+                if (!prod && cleanName) {
+                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
+                }
+                if (!prod && cleanSku) {
+                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE LOWER(sku) = ? AND user_id = ?').get([cleanSku, userId]);
+                }
+                if (prod) {
+                    if (prod.product_type === 'service' || parseFloat(prod.quantity) >= 999000 || parseFloat(prod.opening_stock) >= 999000) {
+                        isServiceOrUnlimited = true;
+                    }
+                    recordQty(prod.quantity);
+                }
+            } catch (e) {}
+
+            // Check inventory & stock tables by id and name so synced stock is never missed
+            if (itemId) {
+                try {
+                    const inv = await db.prepare('SELECT quantity FROM inventory WHERE id = ? AND user_id = ?').get([itemId, userId]);
+                    if (inv) recordQty(inv.quantity);
+                } catch (e) {}
+                try {
+                    const stk = await db.prepare('SELECT quantity FROM stock WHERE id = ? AND user_id = ?').get([itemId, userId]);
+                    if (stk) recordQty(stk.quantity);
+                } catch (e) {}
             }
 
-            if (maxQty === null && itemId) {
-                const prod = await db.prepare('SELECT quantity FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                if (prod) maxQty = parseFloat(prod.quantity) || 0;
-                const inv = await db.prepare('SELECT quantity FROM inventory WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                if (inv && (maxQty === null || parseFloat(inv.quantity) > maxQty)) maxQty = parseFloat(inv.quantity) || 0;
-                const stk = await db.prepare('SELECT quantity FROM stock WHERE id = ? AND user_id = ?').get([itemId, userId]);
-                if (stk && (maxQty === null || parseFloat(stk.quantity) > maxQty)) maxQty = parseFloat(stk.quantity) || 0;
-            }
-
-            if (maxQty === null && cleanName) {
-                const prod = await db.prepare('SELECT quantity FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
-                if (prod) maxQty = parseFloat(prod.quantity) || 0;
-                const inv = await db.prepare('SELECT quantity FROM inventory WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
-                if (inv && (maxQty === null || parseFloat(inv.quantity) > maxQty)) maxQty = parseFloat(inv.quantity) || 0;
-                const stk = await db.prepare('SELECT quantity FROM stock WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
-                if (stk && (maxQty === null || parseFloat(stk.quantity) > maxQty)) maxQty = parseFloat(stk.quantity) || 0;
+            if (cleanName) {
+                try {
+                    const inv = await db.prepare('SELECT quantity FROM inventory WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
+                    if (inv) recordQty(inv.quantity);
+                } catch (e) {}
+                try {
+                    const stk = await db.prepare('SELECT quantity FROM stock WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
+                    if (stk) recordQty(stk.quantity);
+                } catch (e) {}
             }
 
             // Check raw materials availability if item is a group product
@@ -227,7 +250,7 @@ const posController = {
                 }
             }
 
-            const isItemUnlimited = Boolean(item.isUnlimited || (maxQty !== null && maxQty >= 999000));
+            const isItemUnlimited = Boolean(isServiceOrUnlimited || (maxQty !== null && maxQty >= 999000));
             if (!isItemUnlimited && maxQty !== null && sellQty > maxQty) {
                 return sendError(res, `Cannot complete checkout. Requested quantity (${sellQty}) for "${itemName}" exceeds available stock (${maxQty}).`, 400);
             }

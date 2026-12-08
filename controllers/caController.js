@@ -1,6 +1,8 @@
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const storageController = require('./storageController');
 
 const ENCRYPTION_KEY = crypto.createHash('sha256').update(process.env.GST_ENCRYPTION_KEY || 'cliks_gst_secret_key').digest();
@@ -29,6 +31,126 @@ function decrypt(text) {
         console.error('Decryption failed:', e.message);
         return null;
     }
+}
+
+async function resolveClientForCa(db, clientIdParam, caUserId) {
+    const raw = String(clientIdParam || '').trim();
+    if (!raw) return null;
+
+    if (raw.startsWith('db-')) {
+        const invId = parseInt(raw.slice(3), 10);
+        if (!invId) return null;
+        const inv = await db.prepare("SELECT * FROM ca_invitations WHERE id = ?").get(invId);
+        if (!inv) return null;
+        const matchingClient = await db.prepare(`
+            SELECT * FROM ca_clients
+            WHERE ca_user_id = ? AND (business_owner_id = ? OR LOWER(email) = LOWER(?))
+            ORDER BY id DESC LIMIT 1
+        `).get(caUserId, inv.sender_id || -1, inv.sender_email || '');
+        if (matchingClient) return matchingClient;
+        return {
+            id: null,
+            ca_user_id: caUserId,
+            business_owner_id: inv.sender_id || null,
+            email: inv.sender_email || '',
+            name: inv.sender_name || inv.sender_email || 'Business Client',
+            gst_share_status: 'Not Shared'
+        };
+    }
+
+    const numericId = parseInt(raw, 10);
+    if (!numericId) return null;
+    const direct = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(numericId, caUserId);
+    if (direct) return direct;
+    return await db.prepare("SELECT * FROM ca_clients WHERE business_owner_id = ? AND ca_user_id = ? ORDER BY id DESC LIMIT 1").get(numericId, caUserId);
+}
+
+function buildMinimalPdfBuffer(lines = []) {
+    const cleanLines = lines
+        .filter(Boolean)
+        .map(l => String(l).replace(/[()\\]/g, ' ').replace(/[^\x20-\x7E]/g, ' ').slice(0, 80));
+    const textOps = cleanLines.map((line, idx) => `${idx === 0 ? '' : '0 -18 Td '}(${line}) Tj`).join('\n');
+    const streamContent = `BT\n/F1 12 Tf\n50 750 Td\n${textOps || '(Cliks Business Document) Tj'}\nET`;
+    const objects = [
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+        `4 0 obj << /Length ${Buffer.byteLength(streamContent, 'utf8')} >> stream\n${streamContent}\nendstream endobj`,
+        '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj'
+    ];
+    let body = '%PDF-1.4\n';
+    const offsets = [0];
+    for (const obj of objects) {
+        offsets.push(Buffer.byteLength(body, 'utf8'));
+        body += `${obj}\n`;
+    }
+    const xrefPos = Buffer.byteLength(body, 'utf8');
+    body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i < offsets.length; i++) {
+        body += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    body += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+    return Buffer.from(body, 'utf8');
+}
+
+function persistCaUploadFile(fileName, fileDataUrl, fallbackMeta = []) {
+    const uploadsDir = path.join(__dirname, '..', 'uploads');
+    if (!fs.existsSync(uploadsDir)) {
+        fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+    const safeName = path.basename(fileName || `document_${Date.now()}.pdf`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const targetPath = path.join(uploadsDir, safeName);
+
+    if (fileDataUrl && typeof fileDataUrl === 'string') {
+        const commaIdx = fileDataUrl.indexOf(',');
+        const base64Str = commaIdx !== -1 ? fileDataUrl.slice(commaIdx + 1) : fileDataUrl;
+        const buf = Buffer.from(base64Str, 'base64');
+        fs.writeFileSync(targetPath, buf);
+        return safeName;
+    }
+
+    if (!fs.existsSync(targetPath) && safeName.toLowerCase().endsWith('.pdf')) {
+        const pdfBuf = buildMinimalPdfBuffer([
+            'Cliks Business FIN-PRO Compliance Document',
+            `File: ${safeName}`,
+            ...fallbackMeta
+        ]);
+        fs.writeFileSync(targetPath, pdfBuf);
+    }
+    return safeName;
+}
+
+async function getTeamAccessForUser(db, user) {
+    if (!user) return { canManageTeam: false, role: 'Guest', isMainAuditor: false, mainAuditorEmail: null };
+    const email = (user.email || '').trim().toLowerCase();
+    if (!email) return { canManageTeam: true, role: 'Main Auditor', isMainAuditor: true, mainAuditorEmail: null };
+
+    const subordinate = await db.prepare(`
+        SELECT m.*, u.email as owner_email
+        FROM ca_team_members m
+        LEFT JOIN users u ON u.id = m.ca_user_id
+        WHERE LOWER(m.email) = LOWER(?)
+          AND m.ca_user_id != ?
+          AND m.status = 'Active'
+          AND LOWER(COALESCE(m.role, '')) != 'main auditor'
+        ORDER BY m.id DESC LIMIT 1
+    `).get(email, user.id);
+
+    if (subordinate) {
+        return {
+            canManageTeam: false,
+            role: subordinate.role || 'Senior Tax Consultant',
+            isMainAuditor: false,
+            mainAuditorEmail: subordinate.owner_email || null
+        };
+    }
+
+    return {
+        canManageTeam: true,
+        role: 'Main Auditor',
+        isMainAuditor: true,
+        mainAuditorEmail: user.email || null
+    };
 }
 
 const initTableAndColumns = async () => {
@@ -123,6 +245,12 @@ const initTableAndColumns = async () => {
         try { await db.prepare("ALTER TABLE ca_tasks ADD COLUMN phase TEXT").run(); } catch(e) {}
         try { await db.prepare("ALTER TABLE ca_document_versions ADD COLUMN phase TEXT").run(); } catch(e) {}
         try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN phase TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN client_email TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN business_owner_id INTEGER").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN client_id INTEGER").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN advisor_email TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN created_at TEXT").run(); } catch(e) {}
+        try { await db.prepare("ALTER TABLE ca_client_requests ADD COLUMN updated_at TEXT").run(); } catch(e) {}
 
         await db.prepare(`
             CREATE TABLE IF NOT EXISTS ca_gst_access_logs (
@@ -212,9 +340,11 @@ const initTableAndColumns = async () => {
                 file_name TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 uploaded_by INTEGER NOT NULL,
-                uploaded_at TEXT NOT NULL
+                uploaded_at TEXT NOT NULL,
+                phase TEXT
             )
         `).run();
+        try { await db.prepare("ALTER TABLE ca_document_versions ADD COLUMN phase TEXT").run(); } catch(e) {}
 
         await db.prepare(`
             CREATE TABLE IF NOT EXISTS ca_tds_history (
@@ -917,6 +1047,38 @@ const caController = {
     },
 
     // --- NEW PRACTICE WORKSPACE ENDPOINTS ---
+    lookupUserByEmail: async (req, res) => {
+        const email = (req.query.email || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) {
+            return sendSuccess(res, { found: false }, 'Enter a valid email to look up');
+        }
+        try {
+            const user = await db.prepare(`
+                SELECT id, username, business_name, email, role
+                FROM users
+                WHERE LOWER(email) = LOWER(?)
+            `).get(email);
+
+            if (!user) {
+                return sendSuccess(res, { found: false, email }, 'No registered Cliks account found for this email');
+            }
+
+            const displayName = user.business_name || user.username || user.email.split('@')[0];
+            return sendSuccess(res, {
+                found: true,
+                id: user.id,
+                email: user.email,
+                name: displayName,
+                username: user.username,
+                businessName: user.business_name,
+                role: user.role
+            }, 'Registered user found');
+        } catch (error) {
+            console.error('[CA lookupUserByEmail Error]', error);
+            return sendError(res, 'Failed to look up user by email', 500);
+        }
+    },
+
     getClients: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
@@ -939,19 +1101,71 @@ const caController = {
     },
     addClient: async (req, res) => {
         const { name, email, status, regime, income } = req.body;
-        if (!name) return sendError(res, 'Client name is required', 400);
+        if (!name && !email) return sendError(res, 'Client name or email is required', 400);
         try {
             const pending_filings = status === 'Active' ? 0 : 1;
+            const cleanEmail = email ? email.trim().toLowerCase() : '';
+            let businessOwnerId = null;
+            let resolvedName = (name || '').trim();
+
+            if (cleanEmail) {
+                const owner = await db.prepare("SELECT id, username, business_name FROM users WHERE LOWER(email) = ?").get(cleanEmail);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    const accountName = (owner.business_name || owner.username || '').trim();
+                    if (accountName) {
+                        resolvedName = accountName;
+                    }
+                }
+            }
+            if (!resolvedName) {
+                resolvedName = cleanEmail ? cleanEmail.split('@')[0] : 'Client';
+            }
+
+            // Avoid duplicate records for the same (ca_user_id, email)
+            if (cleanEmail) {
+                const existingClient = await db.prepare(`
+                    SELECT * FROM ca_clients
+                    WHERE ca_user_id = ? AND LOWER(email) = LOWER(?)
+                `).get(req.user.id, cleanEmail);
+                if (existingClient) {
+                    await db.prepare(`
+                        UPDATE ca_clients
+                        SET name = ?, business_owner_id = COALESCE(?, business_owner_id), status = ?, regime = ?, income = ?
+                        WHERE id = ?
+                    `).run(
+                        resolvedName,
+                        businessOwnerId,
+                        status || existingClient.status || 'Active',
+                        regime || existingClient.regime || 'New',
+                        parseFloat(income) || existingClient.income || 0,
+                        existingClient.id
+                    );
+                    return sendSuccess(res, {
+                        id: existingClient.id,
+                        business_owner_id: businessOwnerId || existingClient.business_owner_id,
+                        ca_user_id: req.user.id,
+                        name: resolvedName,
+                        email: cleanEmail,
+                        status: status || existingClient.status || 'Active',
+                        regime: regime || existingClient.regime || 'New',
+                        income: parseFloat(income) || existingClient.income || 0,
+                        pendingFilings: existingClient.pending_filings || 0
+                    }, 'Client record synced with registered Business Owner');
+                }
+            }
+
             const result = await db.prepare(`
-                INSERT INTO ca_clients (ca_user_id, name, email, status, regime, income, pending_filings)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(req.user.id, name, email || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
+                INSERT INTO ca_clients (ca_user_id, business_owner_id, name, email, status, regime, income, pending_filings)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(req.user.id, businessOwnerId, resolvedName, cleanEmail || '', status || 'Active', regime || 'New', parseFloat(income) || 0, pending_filings);
             
             const newClient = {
                 id: result.lastInsertRowid,
+                business_owner_id: businessOwnerId,
                 ca_user_id: req.user.id,
-                name,
-                email,
+                name: resolvedName,
+                email: cleanEmail || '',
                 status: status || 'Active',
                 regime: regime || 'New',
                 income: parseFloat(income) || 0,
@@ -967,17 +1181,31 @@ const caController = {
     getRequests: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
-            const list = await db.prepare("SELECT * FROM ca_client_requests WHERE ca_user_id = ? ORDER BY id DESC").all(req.user.id);
+            const email = (req.user.email || '').trim();
+            const list = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE ca_user_id = ?
+                   OR business_owner_id = ?
+                   OR (? != '' AND (LOWER(client_email) = LOWER(?) OR LOWER(client_name) = LOWER(?)))
+                ORDER BY id DESC
+            `).all(req.user.id, req.user.id, email, email, email);
             const mapped = list.map(item => ({
                 id: item.id,
+                caUserId: item.ca_user_id,
+                advisorEmail: item.advisor_email,
+                clientId: item.client_id,
+                businessOwnerId: item.business_owner_id,
                 clientName: item.client_name,
+                clientEmail: item.client_email,
                 title: item.title,
                 description: item.description,
                 status: item.status,
                 dueDate: item.due_date,
                 priority: item.priority,
                 docType: item.doc_type,
-                attachedFile: item.attached_file
+                attachedFile: item.attached_file,
+                createdAt: item.created_at,
+                updatedAt: item.updated_at
             }));
             return sendSuccess(res, mapped, 'Practice requests retrieved');
         } catch (error) {
@@ -986,25 +1214,118 @@ const caController = {
         }
     },
     addRequest: async (req, res) => {
-        const { clientName, title, description, dueDate, priority, docType } = req.body;
+        const { clientName, clientEmail, businessOwnerEmail, clientId, title, description, dueDate, priority, docType } = req.body;
         if (!title) return sendError(res, 'Request title is required', 400);
         try {
             const defaultDate = dueDate || new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().split('T')[0];
+            const now = new Date().toISOString();
+
+            let resolvedEmail = (clientEmail || businessOwnerEmail || '').trim().toLowerCase() || null;
+            let resolvedClientName = (clientName || '').trim();
+            let resolvedClientId = clientId || null;
+            let businessOwnerId = null;
+
+            // 1. Resolve directly from users table if client email provided
+            if (resolvedEmail) {
+                const owner = await db.prepare("SELECT id, username, business_name, email FROM users WHERE LOWER(email) = LOWER(?)").get(resolvedEmail);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    if (!resolvedClientName) resolvedClientName = owner.business_name || owner.username || resolvedEmail;
+                }
+            }
+
+            // 2. Match against CA's practice clients
+            if (!businessOwnerId || !resolvedEmail || !resolvedClientId) {
+                const lookupKey = resolvedEmail || resolvedClientName;
+                const clientRow = resolvedClientId
+                    ? await db.prepare("SELECT * FROM ca_clients WHERE ca_user_id = ? AND id = ?").get(req.user.id, resolvedClientId)
+                    : (lookupKey ? await db.prepare("SELECT * FROM ca_clients WHERE ca_user_id = ? AND (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?))").get(req.user.id, lookupKey, lookupKey) : null);
+                if (clientRow) {
+                    resolvedClientId = clientRow.id;
+                    if (!resolvedEmail && clientRow.email) resolvedEmail = clientRow.email.toLowerCase();
+                    if (!resolvedClientName && clientRow.name) resolvedClientName = clientRow.name;
+                    if (!businessOwnerId && clientRow.business_owner_id) businessOwnerId = clientRow.business_owner_id;
+                    if (!businessOwnerId && resolvedEmail) {
+                        const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(resolvedEmail);
+                        if (owner) businessOwnerId = owner.id;
+                    }
+                }
+            }
+
+            // 3. Match against CA invitations (connected or pending business clients)
+            const advisor = await db.prepare("SELECT email FROM users WHERE id = ?").get(req.user.id);
+            const advisorEmail = req.user.email || advisor?.email || '';
+            if (!businessOwnerId || !resolvedEmail) {
+                const lookupKey = resolvedEmail || resolvedClientName;
+                if (lookupKey) {
+                    const invRow = await db.prepare(`
+                        SELECT * FROM ca_invitations
+                        WHERE (receiver_id = ? OR LOWER(receiver_email) = LOWER(?))
+                          AND (LOWER(sender_email) = LOWER(?) OR LOWER(sender_name) = LOWER(?))
+                        ORDER BY id DESC LIMIT 1
+                    `).get(req.user.id, advisorEmail, lookupKey, lookupKey);
+                    if (invRow) {
+                        businessOwnerId = businessOwnerId || invRow.sender_id;
+                        if (!resolvedEmail && invRow.sender_email) resolvedEmail = invRow.sender_email.toLowerCase();
+                        if (!resolvedClientName && invRow.sender_name) resolvedClientName = invRow.sender_name;
+                    }
+                }
+            }
+
+            // 4. Final fallback against users table by username / business_name / email
+            if (!businessOwnerId && resolvedClientName) {
+                const owner = await db.prepare(`
+                    SELECT id, email, username, business_name FROM users
+                    WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?) OR LOWER(business_name) = LOWER(?)
+                `).get(resolvedClientName, resolvedClientName, resolvedClientName);
+                if (owner) {
+                    businessOwnerId = owner.id;
+                    if (!resolvedEmail && owner.email) resolvedEmail = owner.email.toLowerCase();
+                }
+            }
+
+            const finalClientName = resolvedClientName || resolvedEmail || 'General Client';
             const result = await db.prepare(`
-                INSERT INTO ca_client_requests (ca_user_id, client_name, title, description, status, due_date, priority, doc_type, attached_file)
-                VALUES (?, ?, ?, ?, 'Awaiting Client', ?, ?, ?, null)
-            `).run(req.user.id, clientName || 'General Client', title, description || '', defaultDate, priority || 'Medium', docType || 'Form 16');
-            
+                INSERT INTO ca_client_requests (
+                    ca_user_id, advisor_email, client_id, business_owner_id,
+                    client_name, client_email, title, description, status,
+                    due_date, priority, doc_type, attached_file, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Awaiting Client', ?, ?, ?, null, ?, ?)
+            `).run(
+                req.user.id, advisorEmail, resolvedClientId, businessOwnerId,
+                finalClientName, resolvedEmail, title.trim(), description || '',
+                defaultDate, priority || 'Medium', docType || 'Form 16', now, now
+            );
+
+            const requestId = result.lastInsertRowid;
+
+            // Notify intended business owner when resolved
+            if (businessOwnerId && businessOwnerId !== req.user.id) {
+                const messageText = `Your FIN-PRO Advisor (${advisorEmail || 'CA'}) has requested a document: "${title.trim()}". Due by ${defaultDate}.`;
+                await db.prepare(`
+                    INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                    VALUES (?, ?, ?, 'Document Requested', ?, 'Document Request', 0, ?)
+                `).run(req.user.id, businessOwnerId, businessOwnerId, messageText, now);
+            }
+
             const newRequest = {
-                id: result.lastInsertRowid,
-                clientName: clientName || 'General Client',
-                title,
+                id: requestId,
+                caUserId: req.user.id,
+                advisorEmail,
+                clientId: resolvedClientId,
+                businessOwnerId,
+                clientName: finalClientName,
+                clientEmail: resolvedEmail,
+                title: title.trim(),
                 description: description || '',
                 status: 'Awaiting Client',
                 dueDate: defaultDate,
                 priority: priority || 'Medium',
                 docType: docType || 'Form 16',
-                attachedFile: null
+                attachedFile: null,
+                createdAt: now,
+                updatedAt: now
             };
             return sendSuccess(res, newRequest, 'Request issued successfully');
         } catch (error) {
@@ -1014,20 +1335,31 @@ const caController = {
     },
     uploadRequestDoc: async (req, res) => {
         const { id } = req.params;
+        const { fileName, fileDataUrl } = req.body || {};
         try {
-            const requestRecord = await db.prepare("SELECT * FROM ca_client_requests WHERE id = ? AND ca_user_id = ?").get(id, req.user.id);
+            const email = (req.user.email || '').trim();
+            const requestRecord = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE id = ?
+                  AND (ca_user_id = ? OR business_owner_id = ? OR (? != '' AND (LOWER(client_email) = LOWER(?) OR LOWER(client_name) = LOWER(?))))
+            `).get(id, req.user.id, req.user.id, email, email, email);
             if (!requestRecord) return sendError(res, 'Request not found', 404);
 
             const docTypeNormalized = (requestRecord.doc_type || 'doc').toLowerCase().replace(/\s+/g, '_');
-            const attachedFile = `simulated_upload_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
+            const rawName = fileName || `uploaded_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Request: ${requestRecord.title || ''}`,
+                `Client: ${requestRecord.client_name || requestRecord.client_email || ''}`,
+                `Uploaded By: ${req.user.username || email || 'User'}`
+            ]);
             const docId = `request_${id}`;
             const now = new Date().toISOString();
 
             await db.prepare(`
                 UPDATE ca_client_requests 
-                SET status = 'Under Review', attached_file = ? 
+                SET status = 'Completed', attached_file = ?, updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, id);
+            `).run(attachedFile, now, id);
 
             // Record version
             const latestVersion = await db.prepare("SELECT MAX(version_number) as v FROM ca_document_versions WHERE document_id = ?").get(docId);
@@ -1044,15 +1376,18 @@ const caController = {
             await db.prepare("DELETE FROM ca_document_reviews WHERE document_id = ?").run(docId);
 
             if (requestRecord.ca_user_id) {
-                const senderName = requestRecord.client_name || 'Client';
-                const messageText = `Client ${senderName} has uploaded ${nextVersion > 1 ? 'a revised' : 'a'} document for request: "${requestRecord.title}".`;
-                await db.prepare(`
-                    INSERT INTO notifications (user_id, title, message, type, is_read, created_at)
-                    VALUES (?, ?, ?, 'Info', 0, ?)
-                `).run(requestRecord.ca_user_id, 'Document Uploaded', messageText, now);
+                const targetNotifyId = requestRecord.ca_user_id === req.user.id ? requestRecord.business_owner_id : requestRecord.ca_user_id;
+                if (targetNotifyId) {
+                    const senderName = req.user.username || requestRecord.client_name || 'Client';
+                    const messageText = `${senderName} uploaded ${nextVersion > 1 ? 'a revised' : 'a'} document for request: "${requestRecord.title}" and marked it Completed.`;
+                    await db.prepare(`
+                        INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                        VALUES (?, ?, ?, 'Document Uploaded', ?, 'Info', 0, ?)
+                    `).run(req.user.id, targetNotifyId, targetNotifyId, messageText, now);
+                }
             }
 
-            return sendSuccess(res, { id: parseInt(id), status: 'Under Review', attachedFile, version: nextVersion }, 'Document uploaded successfully');
+            return sendSuccess(res, { id: parseInt(id), status: 'Completed', attachedFile, version: nextVersion }, 'Document uploaded successfully');
         } catch (error) {
             console.error('[CA uploadRequestDoc Error]', error);
             return sendError(res, 'Failed to upload document', 500);
@@ -1298,17 +1633,23 @@ const caController = {
     },
     uploadTaskDoc: async (req, res) => {
         const { id } = req.params;
-        const { phase } = req.body;
+        const { phase, fileName, fileDataUrl } = req.body || {};
         try {
-            const attachedFile = `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const existingTask = await db.prepare("SELECT * FROM ca_tasks WHERE id = ?").get(id);
+            const rawName = fileName || `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Task: ${existingTask?.title || ''}`,
+                `Client: ${existingTask?.client_name || existingTask?.client_email || ''}`,
+                `Uploaded By: ${req.user.username || req.user.email || 'User'}`
+            ]);
             const docId = `task_${id}`;
             const now = new Date().toISOString();
 
             await db.prepare(`
                 UPDATE ca_tasks 
-                SET attached_file = ?, status = 'Completed', phase = ?
+                SET attached_file = ?, status = 'Completed', phase = COALESCE(?, phase), updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, phase || null, id);
+            `).run(attachedFile, phase || null, now, id);
 
             // Fetch the updated task to notify the CA
             const task = await db.prepare("SELECT * FROM ca_tasks WHERE id = ?").get(id);
@@ -1364,22 +1705,26 @@ const caController = {
                 const now = new Date().toISOString();
                 const result = await db.prepare(`
                     INSERT INTO ca_tasks (ca_user_id, client_id, business_owner_id, client_name, title, status, priority, due_date, phase, created_at)
-                    VALUES (?, ?, ?, ?, ?, 'Uploaded', 'Medium', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 'Completed', 'Medium', ?, ?, ?)
                 `).run(req.user.id, clientId, client.business_owner_id, client.name, title, now.split('T')[0], phase, now);
                 task = { id: result.lastInsertRowid, title };
             }
 
             // Use provided filename if available, otherwise generate one
-            const { fileName } = req.body;
-            const attachedFile = fileName || `uploaded_phase_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const { fileName, fileDataUrl } = req.body;
+            const rawName = fileName || `uploaded_phase_doc_${Date.now().toString().slice(-4)}.pdf`;
+            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+                `Phase: ${phase}`,
+                `Client: ${client.name || client.email || ''}`
+            ]);
             const docId = `task_${task.id}`;
             const now = new Date().toISOString();
 
             await db.prepare(`
                 UPDATE ca_tasks
-                SET attached_file = ?, status = 'Uploaded'
+                SET attached_file = ?, status = 'Completed', updated_at = ?
                 WHERE id = ?
-            `).run(attachedFile, task.id);
+            `).run(attachedFile, now, task.id);
 
             const latestVersion = await db.prepare("SELECT MAX(version_number) as v FROM ca_document_versions WHERE document_id = ?").get(docId);
             const nextVersion = (latestVersion?.v || 0) + 1;
@@ -1621,10 +1966,25 @@ const caController = {
             return sendError(res, 'Failed to delete file', 500);
         }
     },
+    getTeamPermissions: async (req, res) => {
+        try {
+            const access = await getTeamAccessForUser(db, req.user);
+            return sendSuccess(res, access, 'Team permissions retrieved');
+        } catch (error) {
+            console.error('[CA getTeamPermissions Error]', error);
+            return sendError(res, 'Failed to fetch team permissions', 500);
+        }
+    },
     getTeamMembers: async (req, res) => {
         try {
             await ensureSeededPracticeData(req.user.id);
-            const list = await db.prepare("SELECT * FROM ca_team_members WHERE ca_user_id = ? ORDER BY id DESC").all(req.user.id);
+            const list = await db.prepare(`
+                SELECT m.*, u.id as user_id
+                FROM ca_team_members m
+                LEFT JOIN users u ON LOWER(m.email) = LOWER(u.email)
+                WHERE m.ca_user_id = ?
+                ORDER BY m.id DESC
+            `).all(req.user.id);
             return sendSuccess(res, list, 'Team members retrieved');
         } catch (error) {
             console.error('[CA getTeamMembers Error]', error);
@@ -1634,6 +1994,10 @@ const caController = {
     removeTeamMember: async (req, res) => {
         const { id } = req.params;
         try {
+            const access = await getTeamAccessForUser(db, req.user);
+            if (!access.canManageTeam) {
+                return sendError(res, 'Only the Main Auditor can remove team members.', 403);
+            }
             await db.prepare("DELETE FROM ca_team_members WHERE id = ? AND ca_user_id = ?").run(id, req.user.id);
             return sendSuccess(res, { id: parseInt(id) }, 'Team member removed successfully');
         } catch (error) {
@@ -1662,6 +2026,10 @@ const caController = {
         }
         
         try {
+            const access = await getTeamAccessForUser(db, req.user);
+            if (!access.canManageTeam) {
+                return sendError(res, 'Only the Main Auditor can invite or add new team members.', 403);
+            }
             await ensureSeededPracticeData(req.user.id);
             
             // Check if already a member
@@ -1740,13 +2108,13 @@ const caController = {
             const senderName = (senderUser && (senderUser.business_name || senderUser.username)) || incomingReq.name;
             const senderEmail = (senderUser && senderUser.email) || incomingReq.email;
             
-            // 1. Add Sender A as team member in B's team
+            // 1. Add Sender A as Main Auditor in B's team view (so B sees A as Main Auditor, not peer/subordinate)
             const result = await db.prepare(`
                 INSERT INTO ca_team_members (ca_user_id, name, email, role, status)
-                VALUES (?, ?, ?, ?, 'Active')
-            `).run(receiverUser.id, senderName, senderEmail, incomingReq.role);
+                VALUES (?, ?, ?, 'Main Auditor', 'Active')
+            `).run(receiverUser.id, senderName, senderEmail);
             
-            // 2. Add Receiver B as team member in A's team (if Sender A exists)
+            // 2. Add Receiver B as team member in A's team (with requested designation, e.g. Senior Tax Consultant)
             if (senderUser) {
                 const receiverName = receiverUser.business_name || receiverUser.username || receiverUser.email.split('@')[0];
                 await db.prepare(`
@@ -1828,7 +2196,7 @@ const caController = {
     getClientDocuments: async (req, res) => {
         const { id } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(id, req.user.id);
+            const client = await resolveClientForCa(db, id, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found', 404);
             }
@@ -1839,60 +2207,69 @@ const caController = {
 
             if (clientUser) {
                 // 1. Fetch expenses/claims proof documents
-                const expenses = await db.prepare("SELECT * FROM expenses WHERE user_id = ? AND is_claim = 'true'").all(clientUser.id);
-                expenses.forEach(exp => {
-                    let files = [];
-                    if (exp.proof_files) {
-                        try {
-                            files = JSON.parse(exp.proof_files);
-                        } catch (e) {}
-                    }
-                    if (!Array.isArray(files) || files.length === 0) {
-                        if (exp.proof_file_path) {
-                            files = [{
-                                path: exp.proof_file_path,
-                                name: exp.proof_file_name || 'Receipt',
-                                type: exp.proof_file_type || 'Image',
-                                timestamp: exp.proof_timestamp || exp.created_at
-                            }];
+                try {
+                    const expenses = await db.prepare("SELECT * FROM expenses WHERE user_id = ? AND is_claim = 'true'").all(clientUser.id);
+                    expenses.forEach(exp => {
+                        let files = [];
+                        if (exp.proof_files) {
+                            try {
+                                files = JSON.parse(exp.proof_files);
+                            } catch (e) {}
                         }
-                    }
-                    files.forEach((file, fIdx) => {
-                        const fileExt = (file.name || '').split('.').pop().toLowerCase();
-                        const isPdf = fileExt === 'pdf' || (file.type || '').toLowerCase().includes('pdf');
-                        allDocs.push({
-                            id: `claim_${exp.id}_${fIdx}`,
-                            source_table: 'expenses',
-                            source_id: exp.id,
-                            name: file.name || exp.proof_file_name || 'Receipt',
-                            path: file.path || exp.proof_file_path,
-                            type: isPdf ? 'PDF' : 'Image',
-                            uploaded_by: exp.employee_name || client.name,
-                            uploaded_at: file.timestamp || exp.proof_timestamp || exp.created_at || exp.date || '',
-                            task_name: `Expense Claim: ${exp.travel_expense || 'Reimbursement'}`
+                        if (!Array.isArray(files) || files.length === 0) {
+                            if (exp.proof_file_path) {
+                                files = [{
+                                    path: exp.proof_file_path,
+                                    name: exp.proof_file_name || 'Receipt',
+                                    type: exp.proof_file_type || 'Image',
+                                    timestamp: exp.proof_timestamp || exp.created_at
+                                }];
+                            }
+                        }
+                        files.forEach((file, fIdx) => {
+                            const fileExt = (file.name || '').split('.').pop().toLowerCase();
+                            const isPdf = fileExt === 'pdf' || (file.type || '').toLowerCase().includes('pdf');
+                            allDocs.push({
+                                id: `claim_${exp.id}_${fIdx}`,
+                                source_table: 'expenses',
+                                source_id: exp.id,
+                                name: file.name || exp.proof_file_name || 'Receipt',
+                                path: file.path || exp.proof_file_path,
+                                type: isPdf ? 'PDF' : 'Image',
+                                uploaded_by: exp.employee_name || client.name,
+                                uploaded_at: file.timestamp || exp.proof_timestamp || exp.created_at || exp.date || '',
+                                task_name: `Expense Claim: ${exp.travel_expense || 'Reimbursement'}`
+                            });
                         });
                     });
-                });
+                } catch (e) {}
 
                 // 2. Fetch GST Invoices LUT documents
-                const gstInvoices = await db.prepare("SELECT * FROM gst_invoices WHERE user_id = ? AND lut_document_path IS NOT NULL").all(clientUser.id);
-                gstInvoices.forEach(inv => {
-                    allDocs.push({
-                        id: `gst_${inv.id}`,
-                        source_table: 'gst_invoices',
-                        source_id: inv.id,
-                        name: inv.lut_file_name || 'LUT Document',
-                        path: inv.lut_document_path,
-                        type: 'PDF',
-                        uploaded_by: inv.lut_uploaded_by || client.name,
-                        uploaded_at: inv.lut_uploaded_at || inv.created_at || inv.invoice_date || '',
-                        task_name: `GST Invoice: ${inv.invoice_number} (Export Under LUT)`
+                try {
+                    const gstInvoices = await db.prepare("SELECT * FROM gst_invoices WHERE user_id = ? AND lut_document_path IS NOT NULL").all(clientUser.id);
+                    gstInvoices.forEach(inv => {
+                        allDocs.push({
+                            id: `gst_${inv.id}`,
+                            source_table: 'gst_invoices',
+                            source_id: inv.id,
+                            name: inv.lut_file_name || 'LUT Document',
+                            path: inv.lut_document_path,
+                            type: 'PDF',
+                            uploaded_by: inv.lut_uploaded_by || client.name,
+                            uploaded_at: inv.lut_uploaded_at || inv.created_at || inv.invoice_date || '',
+                            task_name: `GST Invoice: ${inv.invoice_number} (Export Under LUT)`
+                        });
                     });
-                });
+                } catch (e) {}
             }
 
             // 3. Fetch Client Requests with attached files
-            const clientRequests = await db.prepare("SELECT * FROM ca_client_requests WHERE ca_user_id = ? AND (LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?)) AND attached_file IS NOT NULL").all(req.user.id, client.name, client.email || '');
+            const clientRequests = await db.prepare(`
+                SELECT * FROM ca_client_requests
+                WHERE ca_user_id = ?
+                  AND (client_id = ? OR business_owner_id = ? OR (? != '' AND LOWER(client_email) = LOWER(?)) OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
+                  AND attached_file IS NOT NULL
+            `).all(req.user.id, client.id || -1, client.business_owner_id || -1, client.email || '', client.email || '', client.name || '', client.email || '');
             clientRequests.forEach(reqRec => {
                 const fileExt = (reqRec.attached_file || '').split('.').pop().toLowerCase();
                 const isPdf = fileExt === 'pdf' || (reqRec.doc_type || '').toLowerCase().includes('pdf');
@@ -1914,9 +2291,9 @@ const caController = {
             const clientTasks = await db.prepare(`
                 SELECT * FROM ca_tasks 
                 WHERE ca_user_id = ? 
-                  AND (client_id = ? OR business_owner_id = ? OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
+                  AND (client_id = ? OR business_owner_id = ? OR (? != '' AND LOWER(client_email) = LOWER(?)) OR LOWER(client_name) = LOWER(?) OR LOWER(client_name) = LOWER(?))
                   AND attached_file IS NOT NULL
-            `).all(req.user.id, client.id, client.business_owner_id, client.name, client.email || '');
+            `).all(req.user.id, client.id || -1, client.business_owner_id || -1, client.email || '', client.email || '', client.name || '', client.email || '');
             clientTasks.forEach(taskRec => {
                 const fileExt = (taskRec.attached_file || '').split('.').pop().toLowerCase();
                 const isPdf = fileExt === 'pdf';
@@ -2091,7 +2468,7 @@ const caController = {
     getClientGstCredentials: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2254,6 +2631,7 @@ const caController = {
         }
         try {
             const userId = req.user.id;
+            const userEmail = req.user.email || '';
             const encryptedPassword = encrypt(finalPass);
             const status = share ? 'Shared' : 'Not Shared';
             const sharedAt = share ? new Date().toISOString() : null;
@@ -2261,12 +2639,28 @@ const caController = {
             let connectedAdvisorId = null;
             if (share) {
                 const acceptedInvite = await db.prepare(`
-                    SELECT receiver_id, sender_id FROM ca_invitations 
-                    WHERE (sender_id = ? OR receiver_id = ?) AND status = 'Accepted' 
+                    SELECT receiver_id, sender_id, receiver_email, sender_email FROM ca_invitations 
+                    WHERE (sender_id = ? OR receiver_id = ? OR (? != '' AND LOWER(sender_email) = LOWER(?))) AND status = 'Accepted' 
                     ORDER BY updated_at DESC LIMIT 1
-                `).get(userId, userId);
+                `).get(userId, userId, userEmail, userEmail);
                 if (acceptedInvite) {
-                    connectedAdvisorId = acceptedInvite.sender_id === userId ? acceptedInvite.receiver_id : acceptedInvite.sender_id;
+                    if (acceptedInvite.sender_id === userId || (userEmail && acceptedInvite.sender_email?.toLowerCase() === userEmail.toLowerCase())) {
+                        connectedAdvisorId = acceptedInvite.receiver_id;
+                        if (!connectedAdvisorId && acceptedInvite.receiver_email) {
+                            const caUser = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(acceptedInvite.receiver_email);
+                            if (caUser) connectedAdvisorId = caUser.id;
+                        }
+                    } else {
+                        connectedAdvisorId = acceptedInvite.sender_id;
+                    }
+                }
+                if (!connectedAdvisorId) {
+                    const clientRow = await db.prepare(`
+                        SELECT ca_user_id FROM ca_clients
+                        WHERE business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))
+                        ORDER BY id DESC LIMIT 1
+                    `).get(userId, userEmail, userEmail);
+                    if (clientRow) connectedAdvisorId = clientRow.ca_user_id;
                 }
             }
 
@@ -2275,9 +2669,9 @@ const caController = {
                 if (existing) {
                     await db.prepare(`
                         UPDATE portal_credentials 
-                        SET username = ?, encrypted_password = ?, connected_ca_id = ?, shared_status = ?, shared_date = ?, revoked_date = NULL, updated_at = ?
+                        SET username = ?, encrypted_password = ?, connected_ca_id = COALESCE(?, connected_ca_id), shared_status = ?, shared_date = ?, revoked_date = NULL, updated_at = ?
                         WHERE business_owner_id = ? AND portal_type = ?
-                    `).run(finalUser, encryptedPassword, connectedAdvisorId || existing.connected_ca_id, status, sharedAt, sharedAt, userId, portalType);
+                    `).run(finalUser, encryptedPassword, connectedAdvisorId, status, sharedAt, sharedAt, userId, portalType);
                 } else {
                     await db.prepare(`
                         INSERT INTO portal_credentials (business_owner_id, connected_ca_id, portal_type, username, encrypted_password, shared_status, shared_date, created_at, updated_at)
@@ -2288,13 +2682,26 @@ const caController = {
 
             if (portalType === 'gst') {
                 await db.prepare(
-                    "UPDATE users SET gst_username = ?, gst_password = ?, gst_share_status = ?, gst_shared_at = ?, gst_connected_advisor_id = ? WHERE id = ?"
+                    "UPDATE users SET gst_username = ?, gst_password = ?, gst_share_status = ?, gst_shared_at = ?, gst_connected_advisor_id = COALESCE(?, gst_connected_advisor_id) WHERE id = ?"
                 ).run(finalUser, encryptedPassword, status, sharedAt, connectedAdvisorId, userId);
+            } else if (share) {
+                await db.prepare(
+                    "UPDATE users SET gst_share_status = 'Shared', gst_shared_at = COALESCE(gst_shared_at, ?), gst_connected_advisor_id = COALESCE(?, gst_connected_advisor_id) WHERE id = ?"
+                ).run(sharedAt, connectedAdvisorId, userId);
+            }
 
+            if (share) {
                 if (connectedAdvisorId) {
-                    await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ? AND ca_user_id = ?").run(status, userId, connectedAdvisorId);
+                    await db.prepare("UPDATE ca_clients SET gst_share_status = 'Shared', business_owner_id = COALESCE(business_owner_id, ?) WHERE (business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))) AND ca_user_id = ?").run(userId, userId, userEmail, userEmail, connectedAdvisorId);
+                    try {
+                        const senderLabel = req.user.username || userEmail || 'Business Client';
+                        await db.prepare(`
+                            INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                            VALUES (?, ?, ?, 'Portal Credentials Shared', ?, 'Info', 0, ?)
+                        `).run(userId, connectedAdvisorId, connectedAdvisorId, `${senderLabel} shared ${portalType.toUpperCase()} portal credentials.`, sharedAt);
+                    } catch(e) {}
                 } else {
-                    await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ?").run(status, userId);
+                    await db.prepare("UPDATE ca_clients SET gst_share_status = 'Shared', business_owner_id = COALESCE(business_owner_id, ?) WHERE business_owner_id = ? OR (? != '' AND LOWER(email) = LOWER(?))").run(userId, userId, userEmail, userEmail);
                 }
             }
 
@@ -2306,10 +2713,27 @@ const caController = {
     },
     revokeOwnerGstCredentials: async (req, res) => {
         try {
+            const portalType = (req.query?.portalType || req.body?.portalType || '').trim();
+            const now = new Date().toISOString();
+
+            if (portalType) {
+                try {
+                    await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ?, updated_at = ? WHERE business_owner_id = ? AND portal_type = ?").run(now, now, req.user.id, portalType);
+                } catch(e) {}
+                if (portalType === 'gst') {
+                    await db.prepare("UPDATE users SET gst_username = NULL, gst_password = NULL WHERE id = ?").run(req.user.id);
+                }
+                const remainingShared = await db.prepare("SELECT COUNT(*) as cnt FROM portal_credentials WHERE business_owner_id = ? AND shared_status = 'Shared'").get(req.user.id);
+                const newOverallStatus = (remainingShared?.cnt || 0) > 0 ? 'Shared' : 'Revoked';
+                await db.prepare("UPDATE users SET gst_share_status = ? WHERE id = ?").run(newOverallStatus, req.user.id);
+                await db.prepare("UPDATE ca_clients SET gst_share_status = ? WHERE business_owner_id = ?").run(newOverallStatus, req.user.id);
+                return sendSuccess(res, { revoked: true, portalType, gstShareStatus: newOverallStatus }, `${portalType.toUpperCase()} credentials sharing revoked successfully`);
+            }
+
             await db.prepare("UPDATE users SET gst_username = NULL, gst_password = NULL, gst_share_status = 'Revoked', gst_shared_at = NULL, gst_connected_advisor_id = NULL WHERE id = ?").run(req.user.id);
             await db.prepare("UPDATE ca_clients SET gst_share_status = 'Revoked' WHERE business_owner_id = ?").run(req.user.id);
             try {
-                await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ? WHERE business_owner_id = ?").run(new Date().toISOString(), req.user.id);
+                await db.prepare("UPDATE portal_credentials SET shared_status = 'Revoked', revoked_date = ?, updated_at = ? WHERE business_owner_id = ?").run(now, now, req.user.id);
             } catch(e) {}
 
             return sendSuccess(res, { revoked: true, gstShareStatus: 'Revoked' }, 'Credentials sharing revoked successfully');
@@ -2321,7 +2745,7 @@ const caController = {
     getClientGstStatus: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2371,24 +2795,35 @@ const caController = {
     requestClientGstCredentials: async (req, res) => {
         const { id: clientId } = req.params;
         try {
-            // Authorization: verify the logged-in user owns this ca_clients record
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
 
-            await db.prepare("UPDATE ca_clients SET gst_share_status = 'Requested' WHERE id = ?").run(clientId);
-
-            if (client.business_owner_id) {
-                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE id = ?").run(client.business_owner_id);
-            } else if (client.email) {
-                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE LOWER(email) = LOWER(?)").run(client.email);
+            if (client.id) {
+                await db.prepare("UPDATE ca_clients SET gst_share_status = 'Requested' WHERE id = ?").run(client.id);
             }
 
-            return sendSuccess(res, { requested: true, gstShareStatus: 'Requested' }, 'GST Portal credentials requested successfully');
+            let ownerId = client.business_owner_id;
+            if (!ownerId && client.email) {
+                const owner = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(client.email);
+                if (owner) ownerId = owner.id;
+            }
+            if (ownerId) {
+                await db.prepare("UPDATE users SET gst_share_status = 'Requested' WHERE id = ?").run(ownerId);
+                try {
+                    const now = new Date().toISOString();
+                    await db.prepare(`
+                        INSERT INTO notifications (sender_id, receiver_id, user_id, title, message, type, is_read, created_at)
+                        VALUES (?, ?, ?, 'Portal Credentials Requested', ?, 'Info', 0, ?)
+                    `).run(req.user.id, ownerId, ownerId, `Your FIN-PRO Advisor (${req.user.email || 'CA'}) requested access to your Government & Compliance Portal credentials.`, now);
+                } catch(e) {}
+            }
+
+            return sendSuccess(res, { requested: true, gstShareStatus: 'Requested' }, 'Portal credentials requested successfully');
         } catch (error) {
             console.error('[CA requestClientGstCredentials Error]', error);
-            return sendError(res, 'Failed to request GST credentials', 500);
+            return sendError(res, 'Failed to request portal credentials', 500);
         }
     },
     logGstClientAction: async (req, res) => {
@@ -2398,8 +2833,7 @@ const caController = {
             return sendError(res, 'Action is required', 400);
         }
         try {
-            // Authorization: verify the logged-in user owns this ca_clients record
-            const client = await db.prepare("SELECT * FROM ca_clients WHERE id = ? AND ca_user_id = ?").get(clientId, req.user.id);
+            const client = await resolveClientForCa(db, clientId, req.user.id);
             if (!client) {
                 return sendError(res, 'Client not found or unauthorized', 404);
             }
@@ -2413,7 +2847,7 @@ const caController = {
             await db.prepare(`
                 INSERT INTO ca_gst_access_logs (ca_user_id, client_id, ca_name, client_name, accessed_at, ip_address, action)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(req.user.id, clientId, caName, clientName, now, ipAddress, action);
+            `).run(req.user.id, client.id || 0, caName, clientName, now, ipAddress, action);
 
             return sendSuccess(res, { logged: true, action }, 'Action logged successfully');
         } catch (error) {
@@ -3325,12 +3759,17 @@ const caController = {
     },
 
     addNotification: async (req, res) => {
-        const { receiverId, type, title, message, relatedTaskId } = req.body;
+        const { receiverId, receiverEmail, type, title, message, relatedTaskId } = req.body;
         if (!title || !message) return sendError(res, 'Title and message are required', 400);
 
         try {
             const userId = req.user?.id || req.user?.userId;
-            const targetUserId = receiverId || userId;
+            let resolvedReceiverId = receiverId || null;
+            if (!resolvedReceiverId && receiverEmail) {
+                const targetUser = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(String(receiverEmail).trim());
+                if (targetUser) resolvedReceiverId = targetUser.id;
+            }
+            const targetUserId = resolvedReceiverId || userId;
             const now = new Date().toISOString();
             let result;
             try {

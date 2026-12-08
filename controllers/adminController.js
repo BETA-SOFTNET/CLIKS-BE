@@ -270,6 +270,9 @@ const getPlatformConfig = async (req, res) => {
     if (!mappedConfig.default_trial_days) {
       mappedConfig.default_trial_days = '15';
     }
+    if (mappedConfig.trial_enabled === undefined) {
+      mappedConfig.trial_enabled = 'true';
+    }
     
     return sendSuccess(res, mappedConfig, 'Global configuration loaded.');
   } catch (err) {

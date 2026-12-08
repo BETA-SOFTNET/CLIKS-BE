@@ -206,8 +206,54 @@ const productController = {
                 ? Math.max(parseInt(req.query.offset, 10) || 0, 0)
                 : (page - 1) * limit;
 
+            let whereClause = 'WHERE p.user_id = ?';
+            let whereParams = [req.user.id];
+
+            if (warehouse_id) {
+                whereClause += ` AND (p.warehouse_id = ? OR p.warehouse_id = ? OR p.warehouse_id LIKE ?)`;
+                whereParams.push(String(warehouse_id), `WH-0${warehouse_id}`, `%${warehouse_id}%`);
+            }
+            if (category) {
+                whereClause += ` AND p.category = ?`;
+                whereParams.push(category);
+            }
+            if (item_role) {
+                whereClause += ` AND p.item_role = ?`;
+                whereParams.push(item_role);
+            }
+            if (group_id) {
+                whereClause += ` AND p.group_id = ?`;
+                whereParams.push(group_id);
+            }
+            if (subgroup_id) {
+                whereClause += ` AND p.subgroup_id = ?`;
+                whereParams.push(subgroup_id);
+            }
+            if (status) {
+                whereClause += ` AND p.status = ?`;
+                whereParams.push(status);
+            }
+            if (stock_status) {
+                if (stock_status === 'low') {
+                    if (branchId) {
+                        whereClause += ` AND COALESCE(bs.quantity, 0) <= COALESCE(bs.low_stock_threshold, p.low_stock_threshold, 5)`;
+                    } else {
+                        whereClause += ` AND p.quantity <= p.low_stock_threshold`;
+                    }
+                } else {
+                    whereClause += ` AND p.stock_status = ?`;
+                    whereParams.push(stock_status);
+                }
+            }
+            if (search) {
+                whereClause += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ?)`;
+                whereParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+            }
+
             let query = '';
             let params = [];
+            let countQuery = '';
+            let countParams = [];
 
             if (branchId) {
                 query = `
@@ -221,67 +267,51 @@ const productController = {
                     FROM business_products p
                     LEFT JOIN branch_stock bs ON bs.product_id = p.id AND bs.branch_id = ?
                     LEFT JOIN branches b ON b.id = ?
-                    WHERE p.user_id = ?
+                    ${whereClause}
                 `;
-                params.push(branchId, branchId, req.user.id);
+                params.push(branchId, branchId, ...whereParams);
+                countQuery = `
+                    SELECT COUNT(*) as total
+                    FROM business_products p
+                    LEFT JOIN branch_stock bs ON bs.product_id = p.id AND bs.branch_id = ?
+                    ${whereClause}
+                `;
+                countParams.push(branchId, ...whereParams);
             } else {
                 query = `
                     SELECT p.*
                     FROM business_products p 
-                    WHERE p.user_id = ?
+                    ${whereClause}
                 `;
-                params.push(req.user.id);
-            }
-
-            if (warehouse_id) {
-                query += ` AND (p.warehouse_id = ? OR p.warehouse_id = ? OR p.warehouse_id LIKE ?)`;
-                params.push(String(warehouse_id), `WH-0${warehouse_id}`, `%${warehouse_id}%`);
-            }
-            if (category) {
-                query += ` AND p.category = ?`;
-                params.push(category);
-            }
-            if (item_role) {
-                query += ` AND p.item_role = ?`;
-                params.push(item_role);
-            }
-            if (group_id) {
-                query += ` AND p.group_id = ?`;
-                params.push(group_id);
-            }
-            if (subgroup_id) {
-                query += ` AND p.subgroup_id = ?`;
-                params.push(subgroup_id);
-            }
-            if (status) {
-                query += ` AND p.status = ?`;
-                params.push(status);
-            }
-            if (stock_status) {
-                if (stock_status === 'low') {
-                    if (branchId) {
-                        query += ` AND COALESCE(bs.quantity, 0) <= COALESCE(bs.low_stock_threshold, p.low_stock_threshold, 5)`;
-                    } else {
-                        query += ` AND p.quantity <= p.low_stock_threshold`;
-                    }
-                } else {
-                    query += ` AND p.stock_status = ?`;
-                    params.push(stock_status);
-                }
-            }
-            if (search) {
-                query += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ?)`;
-                params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+                params.push(...whereParams);
+                countQuery = `SELECT COUNT(*) as total FROM business_products p ${whereClause}`;
+                countParams.push(...whereParams);
             }
 
             query += ` ORDER BY p.id DESC LIMIT ? OFFSET ?`;
             params.push(limit, offset);
+            const includeMeta = req.query.include_meta === '1' || req.query.include_meta === 'true';
+
             try {
                 const products = await db.prepare(query).all(...params);
+                if (includeMeta) {
+                    const countRow = await db.prepare(countQuery).get(...countParams);
+                    const total = Number(countRow?.total ?? products.length) || 0;
+                    const totalPages = Math.max(1, Math.ceil(total / limit));
+                    const hasMore = offset + products.length < total;
+                    return sendSuccess(res, { products, total, page, limit, totalPages, hasMore }, 'Products retrieved successfully');
+                }
                 return sendSuccess(res, products, 'Products retrieved successfully');
             } catch (enrichedErr) {
                 console.warn('[Product Controller] Enriched getProducts query failed, falling back to base query:', enrichedErr.message);
                 const fallbackProducts = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(req.user.id, limit, offset);
+                if (includeMeta) {
+                    const countRow = await db.prepare('SELECT COUNT(*) as total FROM business_products WHERE user_id = ?').get(req.user.id);
+                    const total = Number(countRow?.total ?? fallbackProducts.length) || 0;
+                    const totalPages = Math.max(1, Math.ceil(total / limit));
+                    const hasMore = offset + fallbackProducts.length < total;
+                    return sendSuccess(res, { products: fallbackProducts, total, page, limit, totalPages, hasMore }, 'Products retrieved successfully');
+                }
                 return sendSuccess(res, fallbackProducts, 'Products retrieved successfully');
             }
         } catch (error) {

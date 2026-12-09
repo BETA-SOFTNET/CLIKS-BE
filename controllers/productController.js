@@ -1358,7 +1358,10 @@ const productController = {
 
     getStockReport: async (req, res) => {
         try {
-            const list = await db.prepare('SELECT id, name, sku, quantity, low_stock_threshold FROM business_products WHERE user_id = ?').all(req.user.id);
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 5000);
+            const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+            const offset = (page - 1) * limit;
+            const list = await db.prepare('SELECT id, name, sku, quantity, low_stock_threshold FROM business_products WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(req.user.id, limit, offset);
             return sendSuccess(res, list, 'Stock list loaded successfully');
         } catch (error) {
             return sendError(res, 'Failed to load stock report', 500);
@@ -1655,11 +1658,37 @@ const productController = {
         }
     },
 
-    // 24. Dashboard Summary
+    // 24. Dashboard Summary (aggregates across full catalog)
     getDashboardSummary: async (req, res) => {
         try {
-            const count = await db.prepare('SELECT COUNT(*) as product_count FROM business_products WHERE user_id = ?').get(req.user.id);
-            return sendSuccess(res, count, 'Dashboard summary loaded successfully');
+            const summary = await db.prepare(`
+                SELECT
+                    COUNT(*) as product_count,
+                    COALESCE(SUM(CASE
+                        WHEN COALESCE(product_type, 'product') != 'service'
+                         AND COALESCE(quantity, 0) < 999000
+                         AND COALESCE(quantity, 0) <= 10000000
+                         AND COALESCE(purchase_price, 0) <= 100000000
+                        THEN COALESCE(quantity, 0) * COALESCE(purchase_price, 0)
+                        ELSE 0
+                    END), 0) as total_inventory_value,
+                    COALESCE(SUM(CASE
+                        WHEN COALESCE(product_type, 'product') != 'service'
+                         AND COALESCE(quantity, 0) < COALESCE(NULLIF(min_stock, 0), 5)
+                        THEN 1
+                        ELSE 0
+                    END), 0) as low_stock_count,
+                    COALESCE(SUM(CASE
+                        WHEN COALESCE(product_type, 'product') != 'service'
+                         AND COALESCE(quantity, 0) < 999000
+                         AND COALESCE(quantity, 0) <= 10000000
+                        THEN COALESCE(quantity, 0)
+                        ELSE 0
+                    END), 0) as total_physical_units
+                FROM business_products
+                WHERE user_id = ?
+            `).get(req.user.id);
+            return sendSuccess(res, summary || { product_count: 0, total_inventory_value: 0, low_stock_count: 0, total_physical_units: 0 }, 'Dashboard summary loaded successfully');
         } catch (error) {
             return sendError(res, 'Failed to load dashboard summary', 500);
         }

@@ -1583,6 +1583,37 @@ const billingController = {
                     billingOrder, customerName, customerPhone, paymentMode, date, formattedDate, productsJson, totalQuantity, grandTotal, id, userId
                 );
             } else {
+                const itemsList = Array.isArray(record.products) ? record.products : [];
+                for (const item of itemsList) {
+                    const sellQty = parseFloat(item.quantity) || 0;
+                    if (sellQty <= 0) continue;
+                    const itemName = String(item.name || '').trim();
+                    const cleanName = itemName.toLowerCase();
+                    const cleanSku = String(item.sku || '').trim().toLowerCase();
+                    const itemId = item.id;
+
+                    let bpProd = null;
+                    try {
+                        if (itemId && !isNaN(Number(itemId))) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE id = ? AND user_id = ?').get(Number(itemId), req.user.id);
+                        }
+                        if (!bpProd && cleanSku) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE LOWER(TRIM(sku)) = ? AND user_id = ?').get(cleanSku, req.user.id);
+                        }
+                        if (!bpProd && cleanName) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE LOWER(TRIM(name)) = ? AND user_id = ?').get(cleanName, req.user.id);
+                        }
+                    } catch (_) {}
+
+                    if (bpProd) {
+                        const avail = parseFloat(bpProd.quantity) || 0;
+                        const isUnlimited = bpProd.product_type === 'service' || avail >= 999000;
+                        if (!isUnlimited && sellQty > avail) {
+                            return sendError(res, `Out of stock: "${itemName}" has ${avail} available (requested ${sellQty}).`, 400);
+                        }
+                    }
+                }
+
                 await db.prepare(`
                     INSERT INTO simple_billing_records
                     (id, user_id, billing_order, customer_name, customer_phone, payment_mode, date, formatted_date, products, total_quantity, grand_total, created_at)
@@ -1590,6 +1621,44 @@ const billingController = {
                 `).run(
                     id, userId, billingOrder, customerName, customerPhone, paymentMode, date, formattedDate, productsJson, totalQuantity, grandTotal, now
                 );
+
+                // Deduct stock for billed items
+                for (const item of itemsList) {
+                    const sellQty = parseFloat(item.quantity) || 0;
+                    if (sellQty <= 0) continue;
+                    const itemName = String(item.name || '').trim();
+                    const cleanName = itemName.toLowerCase();
+                    const cleanSku = String(item.sku || '').trim().toLowerCase();
+                    const itemId = item.id;
+
+                    try {
+                        let bpProd = null;
+                        if (itemId && !isNaN(Number(itemId))) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE id = ? AND user_id = ?').get(Number(itemId), req.user.id);
+                        }
+                        if (!bpProd && cleanSku) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE LOWER(TRIM(sku)) = ? AND user_id = ?').get(cleanSku, req.user.id);
+                        }
+                        if (!bpProd && cleanName) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type FROM business_products WHERE LOWER(TRIM(name)) = ? AND user_id = ?').get(cleanName, req.user.id);
+                        }
+                        if (bpProd && bpProd.product_type !== 'service' && (parseFloat(bpProd.quantity) || 0) < 999000) {
+                            const nextQty = Math.max(0, (parseFloat(bpProd.quantity) || 0) - sellQty);
+                            const nextStatus = nextQty <= 0 ? 'Out of Stock' : 'In Stock';
+                            await db.prepare('UPDATE business_products SET quantity = ?, stock_status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                .run(nextQty, nextStatus, now, bpProd.id, req.user.id);
+                        }
+                    } catch (_) {}
+
+                    try {
+                        if (cleanName) {
+                            await db.prepare('UPDATE inventory SET quantity = MAX(0, COALESCE(quantity, 0) - ?), updated_at = ? WHERE LOWER(TRIM(name)) = ? AND user_id = ? AND COALESCE(quantity, 0) < 999000')
+                                .run(sellQty, now, cleanName, req.user.id);
+                            await db.prepare('UPDATE stock SET quantity = MAX(0, COALESCE(quantity, 0) - ?), updated_at = ? WHERE LOWER(TRIM(name)) = ? AND user_id = ? AND COALESCE(quantity, 0) < 999000')
+                                .run(sellQty, now, cleanName, req.user.id);
+                        }
+                    } catch (_) {}
+                }
             }
 
             return sendSuccess(res, { id, billingOrder, customerName, grandTotal }, 'Billing record saved successfully');

@@ -153,6 +153,35 @@ const paymentController = {
                 }
             }
 
+            // Also update matching POS order in business_orders so POS credit/due balance reduces & settles
+            try {
+                let posOrder = null;
+                if (invId) {
+                    const rawInv = String(invId).trim();
+                    posOrder = await db.prepare(
+                        'SELECT * FROM business_orders WHERE user_id = ? AND (order_number = ? OR id = ?) LIMIT 1'
+                    ).get(req.user.id, rawInv, !isNaN(parseInt(rawInv)) ? parseInt(rawInv) : -1);
+                }
+                if (!posOrder && custName && custName !== 'General Customer' && custName !== 'Walk-in Customer') {
+                    posOrder = await db.prepare(
+                        "SELECT * FROM business_orders WHERE user_id = ? AND LOWER(customer_name) = LOWER(?) AND (COALESCE(due_amount, 0) > 0 OR LOWER(COALESCE(payment_status, '')) IN ('credit', 'partial', 'pending')) ORDER BY id DESC LIMIT 1"
+                    ).get(req.user.id, custName.trim());
+                }
+                if (posOrder) {
+                    const orderTotal = parseFloat(posOrder.grand_total) || finalTotalOriginal;
+                    const prevPaid = parseFloat(posOrder.paid_amount) || 0;
+                    const nextPaid = prevPaid + finalPaidAmount;
+                    const nextDue = Math.max(0, orderTotal - nextPaid);
+                    const nextPayStatus = nextDue <= 0 ? 'paid' : 'partial';
+                    const nextStatus = nextDue <= 0 ? 'Paid' : 'Partially Paid';
+                    await db.prepare(
+                        'UPDATE business_orders SET paid_amount = ?, due_amount = ?, payment_status = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+                    ).run(nextPaid, nextDue, nextPayStatus, nextStatus, now, posOrder.id, req.user.id);
+                }
+            } catch (e) {
+                console.warn('[Payment Controller] Error updating business_orders credit:', e.message);
+            }
+
             // Increase balance in selected payment account
             try {
                 if (account_id) {

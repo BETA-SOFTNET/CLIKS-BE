@@ -1575,13 +1575,7 @@ const billingController = {
 
             const existing = await db.prepare('SELECT id FROM simple_billing_records WHERE id = ? AND user_id = ?').get(id, userId);
             if (existing) {
-                await db.prepare(`
-                    UPDATE simple_billing_records
-                    SET billing_order = ?, customer_name = ?, customer_phone = ?, payment_mode = ?, date = ?, formatted_date = ?, products = ?, total_quantity = ?, grand_total = ?
-                    WHERE id = ? AND user_id = ?
-                `).run(
-                    billingOrder, customerName, customerPhone, paymentMode, date, formattedDate, productsJson, totalQuantity, grandTotal, id, userId
-                );
+                return sendError(res, `Bill No "${id}" already exists. Please use a unique Bill No.`, 409);
             } else {
                 const itemsList = Array.isArray(record.products) ? record.products : [];
                 for (const item of itemsList) {

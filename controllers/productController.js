@@ -15,6 +15,7 @@ const ensureProductQueryColumns = async () => {
         'ALTER TABLE business_products ADD COLUMN subgroup_id INTEGER',
         "ALTER TABLE business_products ADD COLUMN stock_status TEXT DEFAULT 'In Stock'",
         'ALTER TABLE business_products ADD COLUMN hsn_code TEXT',
+        'ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL',
         'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5'
     ];
     for (const sql of alters) {
@@ -444,7 +445,9 @@ const productController = {
             const discount = discount_percentage;
             const barcode = body.barcode !== undefined ? body.barcode : product.barcode;
             const trimmedBarcode = (barcode && String(barcode).trim()) ? String(barcode).trim() : null;
-            if (trimmedBarcode) {
+            const existingProductBarcode = (product.barcode && String(product.barcode).trim()) ? String(product.barcode).trim() : null;
+            const isBarcodeChanged = body.barcode !== undefined && (trimmedBarcode || '').toLowerCase() !== (existingProductBarcode || '').toLowerCase();
+            if (trimmedBarcode && isBarcodeChanged) {
                 const existingByBarcode = await db.prepare(
                     'SELECT id, name FROM business_products WHERE user_id = ? AND id != ? AND LOWER(TRIM(barcode)) = LOWER(?) LIMIT 1'
                 ).get(req.user.id, product.id, trimmedBarcode);

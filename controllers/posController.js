@@ -171,16 +171,16 @@ const posController = {
             try {
                 let prod = null;
                 if (itemId && (!item.source || item.source === 'products')) {
-                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
+                    prod = await db.prepare('SELECT quantity, product_type FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
                 }
                 if (!prod && cleanName) {
-                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
+                    prod = await db.prepare('SELECT quantity, product_type FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
                 }
                 if (!prod && cleanSku) {
-                    prod = await db.prepare('SELECT quantity, product_type, opening_stock FROM business_products WHERE LOWER(sku) = ? AND user_id = ?').get([cleanSku, userId]);
+                    prod = await db.prepare('SELECT quantity, product_type FROM business_products WHERE LOWER(sku) = ? AND user_id = ?').get([cleanSku, userId]);
                 }
                 if (prod) {
-                    if (prod.product_type === 'service' || parseFloat(prod.quantity) >= 999000 || parseFloat(prod.opening_stock) >= 999000) {
+                    if (prod.product_type === 'service' || parseFloat(prod.quantity) >= 999000) {
                         isServiceOrUnlimited = true;
                     }
                     recordQty(prod.quantity);

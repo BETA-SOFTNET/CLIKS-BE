@@ -1,3 +1,4 @@
+
 name: Deploy to Production
 
 on:
@@ -12,15 +13,24 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    environment: production   # required reviewers approve here
+    environment: production
+
     steps:
       - name: Trigger Coolify deploy
         run: |
           response=$(curl -sS -w "\n%{http_code}" \
+            -X POST \
             -H "Authorization: Bearer ${{ secrets.coolify_Cliks_Bus_BE_Prod_token }}" \
+            -H "Accept: application/json" \
             "${{ secrets.coolify_Cliks_Bus_BE_Prod_url }}/api/v1/deploy?uuid=${{ secrets.coolify_Cliks_Bus_BE_Prod_uuid }}&force=false")
+
           echo "$response"
+
           code=$(echo "$response" | tail -n1)
-          if [ "$code" -ge 400 ]; then
-            echo "Deploy trigger failed"; exit 1
+
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "Deploy trigger failed"
+            exit 1
           fi
+
+          echo "Deploy trigger successful"

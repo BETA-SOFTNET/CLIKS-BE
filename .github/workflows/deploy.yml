@@ -1,30 +1,26 @@
-name: Deploy Backend to Server
+name: Deploy to Production
 
 on:
   push:
-    branches:
-      - main
+    branches: [production]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
+    environment: production   # required reviewers approve here
     steps:
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1.0.0
-
-        with:
-          host: 204.168.244.118
-          username: root
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            cd /var/www/CLIKS-BE
-
-            git fetch origin
-            git reset --hard origin/main
-
-            npm install
-
-            pm2 restart cliks-be
-
-            pm2 save
+      - name: Trigger Coolify deploy
+        run: |
+          response=$(curl -sS -w "\n%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.coolify_Cliks_Bus_BE_Prod_token }}" \
+            "${{ secrets.coolify_Cliks_Bus_BE_Prod_url }}/api/v1/deploy?uuid=${{ secrets.coolify_Cliks_Bus_BE_Prod_uuid }}&force=false")
+          echo "$response"
+          code=$(echo "$response" | tail -n1)
+          if [ "$code" -ge 400 ]; then
+            echo "Deploy trigger failed"; exit 1
+          fi

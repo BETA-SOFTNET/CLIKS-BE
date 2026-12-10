@@ -43,10 +43,19 @@ router.post('/import-file', csvUpload.single('file'), (req, res) => {
         try { fs.unlinkSync(req.file.path); } catch (_) {}
         return res.status(400).json({ success: false, message: 'Invalid columnMap JSON' });
     }
+    let defaults = {};
+    try {
+        defaults = typeof req.body?.defaults === 'string'
+            ? JSON.parse(req.body.defaults)
+            : (req.body?.defaults || {});
+    } catch (_) {
+        defaults = {};
+    }
     const job = bulkImportJobService.startProductCsvImportJob({
         userId: req.user.id,
         filePath: req.file.path,
-        columnMap
+        columnMap,
+        defaults
     });
     return res.status(202).json({
         success: true,

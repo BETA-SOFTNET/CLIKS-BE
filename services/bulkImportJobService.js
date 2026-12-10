@@ -137,8 +137,10 @@ async function processProductCsvJob(job, filePath, columnMap) {
                             continue;
                         }
 
+                        const defaults = job.defaults || {};
+                        const defaultTaxVal = defaults.tax_percentage !== undefined && defaults.tax_percentage !== '' ? toNum(defaults.tax_percentage, 18) : 18;
                         const rawTax = item.tax_percentage !== undefined && item.tax_percentage !== '' ? item.tax_percentage : item.gst_percentage;
-                        const resolvedTax = toNum(rawTax, 18);
+                        const resolvedTax = toNum(rawTax, defaultTaxVal);
                         const resolvedGst = toNum(item.gst_percentage !== undefined && item.gst_percentage !== '' ? item.gst_percentage : rawTax, resolvedTax);
                         const resolvedDiscount = toNum(item.discount_percentage !== undefined && item.discount_percentage !== '' ? item.discount_percentage : item.discount, 0);
                         const resolvedUnit = toStr(item.unit, toStr(item.primary_unit, 'PCS'));
@@ -150,7 +152,10 @@ async function processProductCsvJob(job, filePath, columnMap) {
                         const rawHasWarranty = String(item.has_warranty || 'No').trim().toLowerCase();
                         const finalHasWarranty = (rawHasWarranty === 'yes' || rawHasWarranty === 'true' || rawHasWarranty === '1') ? 'Yes' : 'No';
                         const rawMaterialsVal = item.raw_materials ? String(item.raw_materials) : null;
-                        const qty = toNum(item.quantity, 0);
+                        const defaultQtyVal = defaults.stock_mode === 'unlimited' ? 999999 : 0;
+                        const qty = (item.quantity !== undefined && item.quantity !== '') ? toNum(item.quantity, defaultQtyVal) : defaultQtyVal;
+                        const defaultSellingPriceVal = defaults.selling_price !== undefined && defaults.selling_price !== '' ? toNum(defaults.selling_price, 0) : 0;
+                        const resolvedSellingPrice = (item.selling_price !== undefined && item.selling_price !== '') ? toNum(item.selling_price, defaultSellingPriceVal) : defaultSellingPriceVal;
                         const lowStockThreshold = toNum(item.low_stock_threshold, 5);
                         const resolvedStockStatus = toStr(item.stock_status, qty <= lowStockThreshold ? 'Low Stock' : 'In Stock');
                         const providedBarcode = toStr(item.barcode, null);
@@ -177,7 +182,7 @@ async function processProductCsvJob(job, filePath, columnMap) {
                             toNum(item.damaged_stock, 0),
                             toNum(item.expired_stock, 0),
                             toNum(item.purchase_price, 0),
-                            toNum(item.selling_price, 0),
+                            resolvedSellingPrice,
                             toNum(item.wholesale_price, 0),
                             toNum(item.dealer_price, 0),
                             toNum(item.mrp, 0),
@@ -245,12 +250,13 @@ async function processProductCsvJob(job, filePath, columnMap) {
     }
 }
 
-function startProductCsvImportJob({ userId, filePath, columnMap }) {
+function startProductCsvImportJob({ userId, filePath, columnMap, defaults = {} }) {
     pruneOldJobs();
     const jobId = uuidv4();
     const job = {
         jobId,
         userId,
+        defaults,
         module: 'products',
         status: 'queued',
         processedRows: 0,

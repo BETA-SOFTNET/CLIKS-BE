@@ -222,8 +222,15 @@ const paymentController = {
         try {
             const now = new Date().toISOString();
 
-            // Locate credit purchase bill using Bill Number (purchase_id)
-            const purchase = await db.prepare("SELECT * FROM business_purchases WHERE user_id = ? AND (purchase_number = ? OR id = ? || 0)").get(req.user.id, purchase_id, purchase_id);
+            // Locate credit purchase bill using Bill Number (purchase_id) or latest unpaid purchase for supplier
+            let purchase = null;
+            if (purchase_id) {
+                const rawPur = String(purchase_id).trim();
+                purchase = await db.prepare("SELECT * FROM business_purchases WHERE user_id = ? AND (purchase_number = ? OR id = ?) LIMIT 1").get(req.user.id, rawPur, !isNaN(parseInt(rawPur)) ? parseInt(rawPur) : -1);
+            }
+            if (!purchase && supplier_name) {
+                purchase = await db.prepare("SELECT * FROM business_purchases WHERE user_id = ? AND LOWER(supplier_name) = LOWER(?) AND (COALESCE(due_amount, grand_total - COALESCE(paid_amount, 0)) > 0 OR LOWER(COALESCE(status, '')) != 'paid') ORDER BY id DESC LIMIT 1").get(req.user.id, String(supplier_name).trim());
+            }
             const resolvedPurchaseId = purchase ? purchase.id : (purchase_id && !isNaN(parseInt(purchase_id)) ? parseInt(purchase_id) : null);
 
             const result = await db.prepare(
@@ -234,10 +241,11 @@ const paymentController = {
             if (purchase) {
                 const newPaidAmount = (parseFloat(purchase.paid_amount) || 0) + numAmount;
                 const totalToPay = parseFloat(purchase.grand_total) || 0;
+                const newDueAmount = Math.max(0, totalToPay - newPaidAmount);
 
                 let newPaymentStatus = 'pending';
                 let newStatus = 'Pending';
-                if (newPaidAmount >= totalToPay) {
+                if (newDueAmount <= 0) {
                     newPaymentStatus = 'paid';
                     newStatus = 'Paid';
                 } else if (newPaidAmount > 0) {
@@ -245,8 +253,20 @@ const paymentController = {
                     newStatus = 'Partially Paid';
                 }
 
-                // Update Credit Purchase bill status and paid amount
-                await db.prepare('UPDATE business_purchases SET paid_amount = ?, payment_status = ?, status = ? WHERE id = ?').run(newPaidAmount, newPaymentStatus, newStatus, purchase.id);
+                // Update Credit Purchase bill status, paid_amount, and due_amount
+                try {
+                    await db.prepare('UPDATE business_purchases SET paid_amount = ?, due_amount = ?, payment_status = ?, status = ? WHERE id = ?').run(newPaidAmount, newDueAmount, newPaymentStatus, newStatus, purchase.id);
+                } catch (_) {
+                    await db.prepare('UPDATE business_purchases SET paid_amount = ?, payment_status = ?, status = ? WHERE id = ?').run(newPaidAmount, newPaymentStatus, newStatus, purchase.id);
+                }
+
+                // Also reduce supplier running_payable / outstanding_balance if tracked on suppliers table
+                try {
+                    const supName = supplier_name || purchase.supplier_name;
+                    if (supName) {
+                        await db.prepare('UPDATE suppliers SET outstanding_balance = MAX(0, COALESCE(outstanding_balance, 0) - ?), updated_at = ? WHERE user_id = ? AND LOWER(name) = LOWER(?)').run(numAmount, now, req.user.id, String(supName).trim());
+                    }
+                } catch (_) {}
 
                 // Update matching Credit Purchase in accounting ledger
                 const creditLedger = await db.prepare("SELECT * FROM accounting WHERE user_id = ? AND category = 'Inventory Purchases' AND mode = 'Payables' AND notes LIKE ?").get(req.user.id, `%Purchase #${purchase.purchase_number}%`);

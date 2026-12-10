@@ -3,6 +3,7 @@ const { sendSuccess, sendError } = require('../utils/response');
 const { STANDARD_UNITS } = require('../utils/unitConversion');
 const { getEffectiveBranchId } = require('../utils/branchHelper');
 const { generateEan13FromId, generateUniqueEan13Barcode, backfillMissingBarcodes } = require('../utils/barcodeGenerator');
+const { uploadImageValueToS3 } = require('../utils/s3Storage');
 
 let productQueryColsEnsured = false;
 const ensureProductQueryColumns = async () => {
@@ -151,8 +152,10 @@ const productController = {
             if (result && result.lastInsertRowid) {
                 const assignedBarcode = (barcode && String(barcode).trim()) ? String(barcode).trim() : generateEan13FromId(result.lastInsertRowid, req.user.id);
                 try { await db.prepare('UPDATE business_products SET barcode = ?, is_weighted = ? WHERE id = ?').run(assignedBarcode, is_weighted, result.lastInsertRowid); } catch (_) {}
-                const imgVal = req.body.image_url || req.body.imageUrl || req.body.image || null;
-                if (imgVal) {
+                const rawImgVal = req.body.image_url || req.body.imageUrl || req.body.image || null;
+                if (rawImgVal) {
+                    let imgVal = rawImgVal;
+                    try { imgVal = await uploadImageValueToS3(rawImgVal, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 image upload warning:', s3Err.message); }
                     try { await db.prepare("ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL").run(); } catch (_) {}
                     try { await db.prepare('UPDATE business_products SET image_url = ? WHERE id = ?').run(imgVal, result.lastInsertRowid); } catch (_) {}
                 }
@@ -607,7 +610,11 @@ const productController = {
             }
 
             if (body.image_url !== undefined || body.imageUrl !== undefined || body.image !== undefined) {
-                const imgVal = body.image_url !== undefined ? body.image_url : (body.imageUrl !== undefined ? body.imageUrl : body.image);
+                const rawImgVal = body.image_url !== undefined ? body.image_url : (body.imageUrl !== undefined ? body.imageUrl : body.image);
+                let imgVal = rawImgVal;
+                if (rawImgVal) {
+                    try { imgVal = await uploadImageValueToS3(rawImgVal, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 image update warning:', s3Err.message); }
+                }
                 try {
                     await db.prepare("ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL").run();
                 } catch (_) {}
@@ -703,10 +710,14 @@ const productController = {
         const { id } = req.params;
         const { image_url } = req.body;
         try {
+            let resolvedImageUrl = image_url;
+            if (image_url) {
+                try { resolvedImageUrl = await uploadImageValueToS3(image_url, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 gallery upload warning:', s3Err.message); }
+            }
             const result = await db.prepare(`
                 INSERT INTO product_images (product_id, user_id, image_url, created_at)
                 VALUES (?, ?, ?, ?)
-            `).run(id, req.user.id, image_url, new Date().toISOString());
+            `).run(id, req.user.id, resolvedImageUrl, new Date().toISOString());
 
             const created = await db.prepare('SELECT * FROM product_images WHERE id = ?').get(result.lastInsertRowid);
             return sendSuccess(res, created, 'Product image uploaded successfully', 201);

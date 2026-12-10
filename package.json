@@ -9,6 +9,7 @@
     "test": "cross-env NODE_ENV=test jest --detectOpenHandles --forceExit"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1188.0",
     "@sentry/node": "^10.48.0",
     "archiver": "^8.0.0",
     "axios": "^1.16.1",

@@ -419,41 +419,7 @@ const paymentController = {
                     ORDER BY id ASC
                 `).all(req.user.id);
 
-                // Retrieve system-wide bank accounts and accounting accounts as well to ensure complete visibility
-                const sysBankAccounts = await db.prepare(`
-                    SELECT 
-                        id,
-                        id as bank_account_id,
-                        bank_name,
-                        COALESCE(NULLIF(bank_name, ''), NULLIF(account_holder, ''), 'Bank Account') as bank_account_name,
-                        account_number,
-                        ifsc as ifsc_code,
-                        branch as branch_name,
-                        current_balance,
-                        status,
-                        'bank' as type
-                    FROM bank_accounts
-                    ORDER BY id ASC
-                `).all();
-
-                const sysAccBanks = await db.prepare(`
-                    SELECT 
-                        id,
-                        id as bank_account_id,
-                        COALESCE(NULLIF(bank_name, ''), account_name, 'Bank') as bank_name,
-                        account_name as bank_account_name,
-                        account_number,
-                        ifsc_code,
-                        branch_name,
-                        CAST(COALESCE(balance, 0) as REAL) as current_balance,
-                        status,
-                        'bank' as type
-                    FROM accounting
-                    WHERE entry_type = 'AccountConfig' AND LOWER(account_name) NOT LIKE '%cash%'
-                    ORDER BY id ASC
-                `).all();
-
-                let allBankList = [...(bankAccounts || []), ...(accountingBanks || []), ...(sysBankAccounts || []), ...(sysAccBanks || [])];
+                let allBankList = [...(bankAccounts || []), ...(accountingBanks || [])];
 
                 // Deduplicate by account_number / id
                 const uniqueBanks = [];

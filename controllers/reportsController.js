@@ -266,20 +266,27 @@ const reportsController = {
             const isMainBranch = Boolean(branchInfo?.is_main_branch === 1 || branchInfo?.is_main_branch === true || branchInfo?.is_main_branch === '1');
             const { clause: invBranchClause, params: invBranchParams } = getBranchSqlCondition(branchId, isMainBranch);
 
-            let sql = `SELECT items FROM business_invoices WHERE user_id = ? AND items IS NOT NULL AND items != ''${invBranchClause}`;
+            let sql = `SELECT items, invoice_date, created_at FROM business_invoices WHERE user_id = ? AND items IS NOT NULL AND items != ''${invBranchClause}`;
             const invoices = await db.prepare(sql).all(req.user.id, ...invBranchParams);
             const productMap = {};
             
             invoices.forEach(inv => {
                 try {
                     const items = JSON.parse(inv.items);
+                    const invDate = inv.invoice_date || inv.created_at || null;
                     if (Array.isArray(items)) {
                         items.forEach(item => {
                             const name = item.product_name || item.name || item.description || 'Unknown Product';
-                            if (!productMap[name]) productMap[name] = { name, total_sales: 0, total_quantity: 0, discount_amount: 0 };
-                            productMap[name].total_sales += parseFloat(item.total || item.amount || 0);
+                            const baseAmt = parseFloat(item.total || item.amount || 0);
+                            const taxAmt = parseFloat(item.tax_amount || item.gst_amount || 0);
+                            const totalWithGst = baseAmt + (isNaN(taxAmt) ? 0 : taxAmt);
+                            if (!productMap[name]) productMap[name] = { name, total_sales: 0, total_quantity: 0, discount_amount: 0, date: invDate };
+                            productMap[name].total_sales += totalWithGst;
                             productMap[name].total_quantity += parseFloat(item.quantity || 1);
                             productMap[name].discount_amount += parseFloat(item.discount_amount || 0);
+                            if (invDate && (!productMap[name].date || invDate > productMap[name].date)) {
+                                productMap[name].date = invDate;
+                            }
                         });
                     }
                 } catch (e) {}

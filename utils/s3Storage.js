@@ -35,11 +35,15 @@ function getS3Client() {
 }
 
 function buildPublicUrl(key) {
+    const bucket = process.env.AWS_S3_BUCKET;
     const customBase = process.env.AWS_S3_PUBLIC_URL ? String(process.env.AWS_S3_PUBLIC_URL).replace(/\/+$/, '') : '';
     if (customBase) {
-        return `${customBase}/${key}`;
+        const cleanKey = String(key || '').replace(/^\/+/, '');
+        if (bucket && customBase.endsWith(`/${bucket}`) && !cleanKey.startsWith(`${bucket}/`)) {
+            return `${customBase}/${bucket}/${cleanKey}`;
+        }
+        return `${customBase}/${cleanKey}`;
     }
-    const bucket = process.env.AWS_S3_BUCKET;
     const region = process.env.AWS_REGION || 'ap-south-1';
     return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
 }

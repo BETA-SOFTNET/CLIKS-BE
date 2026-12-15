@@ -254,20 +254,34 @@ const staffController = {
 
             let tableCols = ALLOWED_STAFF_COLS;
             try {
-                const pragmaCols = await db.prepare('PRAGMA table_info(employees)').all();
-                if (Array.isArray(pragmaCols) && pragmaCols.length > 0) {
-                    tableCols = pragmaCols.map(c => c.name);
+                const pgCols = await db.prepare("SELECT column_name FROM information_schema.columns WHERE table_name = 'employees'").all();
+                if (Array.isArray(pgCols) && pgCols.length > 0) {
+                    tableCols = pgCols.map(c => c.column_name);
+                } else {
+                    const pragmaCols = await db.prepare('PRAGMA table_info(employees)').all();
+                    if (Array.isArray(pragmaCols) && pragmaCols.length > 0) {
+                        tableCols = pragmaCols.map(c => c.name);
+                    }
                 }
             } catch (pragmaErr) {
-                console.warn('[Staff Controller] PRAGMA table_info fallback to allowed columns');
+                console.warn('[Staff Controller] column lookup fallback to allowed columns');
             }
+
+            const NULLABLE_TYPED_COLS = new Set([
+                'dob', 'joining_date', 'basic_salary', 'performance_rating',
+                'leave_balance', 'monthly_leave_quota', 'annual_bonus',
+                'annual_bonus_pct', 'target_score'
+            ]);
 
             const updates = [];
             const params = [];
             for (const [key, value] of Object.entries(fields)) {
                 if (key !== 'id' && key !== 'user_id' && tableCols.includes(key)) {
                     updates.push(`${key} = ?`);
-                    params.push(typeof value === 'object' && value !== null ? JSON.stringify(value) : value);
+                    const normalizedVal = (value === '' && NULLABLE_TYPED_COLS.has(key))
+                        ? null
+                        : (typeof value === 'object' && value !== null ? JSON.stringify(value) : value);
+                    params.push(normalizedVal);
                 }
             }
 

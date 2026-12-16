@@ -37,7 +37,7 @@ const isTrialTier = (planName) => {
  * Fetches admin-configured trial period settings from platform_config.
  */
 const getTrialConfig = async () => {
-  let defaultTrialDays = 15;
+  let defaultTrialDays = 14;
   let trialEnabled = true;
 
   try {

@@ -702,7 +702,8 @@ const paymentController = {
 
             if (!gatewayResponse.ok) {
                 console.error('[Cashfree API Handshake Failed]:', responseData);
-                return sendError(res, responseData.message || 'Cashfree provider error', gatewayResponse.status);
+                const safeStatus = gatewayResponse.status === 401 ? 502 : gatewayResponse.status;
+                return sendError(res, responseData.message || 'Cashfree provider error', safeStatus);
             }
 
             return sendSuccess(res, {

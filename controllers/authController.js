@@ -692,6 +692,9 @@ const login = async (req, res) => {
     subscription_days_remaining: user.subscription_days_remaining ?? 0,
     days_remaining: user.subscription_days_remaining ?? 0,
     active_subscriptions: parsedSubs,
+    effective_personal_plan: personalBundle.effectivePlan,
+    bundled_personal_plan: personalBundle.bundledPlan,
+    personal_plan_source: personalBundle.source,
     trial_used: hasUsedTrial(user, parsedSubs),
     trial_expired: Boolean(parsedSubs?.business?.trial_expired),
     is_verified: true,
@@ -737,6 +740,8 @@ const getMe = async (req, res) => {
   const username = user?.username || req.user.username || (req.user.email ? req.user.email.split('@')[0] : 'User');
   const isFinProVerified = caVer?.status === 'VERIFIED';
   const parsedSubs = parseActiveSubscriptions(user?.active_subscriptions);
+  const isPrimaryOwner = req.user?.is_primary !== false && req.user?.isPrimary !== false;
+  const personalBundle = resolveEffectivePersonalPlan(parsedSubs, isPrimaryOwner);
   const safeData = {
     id: user?.id || req.user.id,
     username: username,
@@ -752,6 +757,9 @@ const getMe = async (req, res) => {
     subscription_days_remaining: user?.subscription_days_remaining ?? 0,
     days_remaining: user?.subscription_days_remaining ?? 0,
     active_subscriptions: parsedSubs,
+    effective_personal_plan: personalBundle.effectivePlan,
+    bundled_personal_plan: personalBundle.bundledPlan,
+    personal_plan_source: personalBundle.source,
     trial_used: hasUsedTrial(user, parsedSubs),
     trial_expired: Boolean(parsedSubs?.business?.trial_expired),
     is_finpro_verified: isFinProVerified,

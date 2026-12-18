@@ -3,16 +3,53 @@ name: Deploy CLIKS-BE to Test (Coolify)
 on:
   push:
     branches:
-      - test   # change to your test/dev branch name
+      - test
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Trigger Coolify deployment for BE (test)
+      - name: Sync Cashfree Envs & Trigger Coolify deployment for BE (test)
+        env:
+          COOLIFY_URL: ${{ secrets.TEST_BE_COOLIFY_URL }}
+          COOLIFY_UUID: ${{ secrets.TEST_BE_COOLIFY_UUID }}
+          COOLIFY_TOKEN: ${{ secrets.TEST_BE_COOLIFY_TOKEN }}
+          CASHFREE_CLIENT_ID: ${{ secrets.CASHFREE_CLIENT_ID_TEST || secrets.CASHFREE_CLIENT_ID }}
+          CASHFREE_SECRET_KEY: ${{ secrets.CASHFREE_SECRET_KEY_TEST || secrets.CASHFREE_SECRET_KEY }}
+          CASHFREE_ENV: sandbox
         run: |
+          set -e
+          URL=$(printf '%s' "$COOLIFY_URL" | tr -d '[:space:]' | sed 's:/*$::')
+          UUID=$(printf '%s' "$COOLIFY_UUID" | tr -d '[:space:]')
+          TOKEN=$(printf '%s' "$COOLIFY_TOKEN" | tr -d '[:space:]')
+
+          sync_coolify_env() {
+            local key="$1"
+            local val="$2"
+            [ -z "$val" ] && return 0
+            local payload
+            payload=$(jq -nc --arg k "$key" --arg v "$val" '{key:$k,value:$v,is_build_time:false,is_preview:false}')
+            local patch_code
+            patch_code=$(curl -sS -o /dev/null -w "%{http_code}" -X PATCH \
+              "$URL/api/v1/applications/$UUID/envs" \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$payload" || true)
+            if [ "$patch_code" != "200" ] && [ "$patch_code" != "201" ]; then
+              curl -sS -o /dev/null -X POST \
+                "$URL/api/v1/applications/$UUID/envs" \
+                -H "Authorization: Bearer $TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "$payload" || true
+            fi
+          }
+
+          sync_coolify_env "CASHFREE_CLIENT_ID" "$(printf '%s' "$CASHFREE_CLIENT_ID" | tr -d '[:space:]')"
+          sync_coolify_env "CASHFREE_SECRET_KEY" "$(printf '%s' "$CASHFREE_SECRET_KEY" | tr -d '[:space:]')"
+          sync_coolify_env "CASHFREE_ENV" "$CASHFREE_ENV"
+
           curl --fail --silent --show-error \
             --request POST \
-            --header "Authorization: Bearer ${{ secrets.TEST_BE_COOLIFY_TOKEN }}" \
-            "${{ secrets.TEST_BE_COOLIFY_URL }}/api/v1/deploy?uuid=${{ secrets.TEST_BE_COOLIFY_UUID }}&force=false"
+            --header "Authorization: Bearer $TOKEN" \
+            "$URL/api/v1/deploy?uuid=$UUID&force=false"

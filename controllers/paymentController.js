@@ -683,7 +683,9 @@ const paymentController = {
                     customer_email: req.user?.email || 'user@cliksbusiness.com'
                 },
                 order_meta: {
-                    notify_url: `https://cliks.beta-softnet.com/api/v1/payments/webhook`
+                    notify_url: isProd
+                        ? 'https://api.cliksbusiness.com/api/v1/payments/webhook'
+                        : 'https://api-test.cliksbusiness.com/api/v1/payments/webhook'
                 }
             };
 

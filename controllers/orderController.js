@@ -106,7 +106,7 @@ const syncIncomingCustomerPurchases = async (user) => {
                         advance_amount, shipping_charge, subtotal, total_discount, total_tax,
                         grand_total, pending_amount, source_purchase_id, source_purchase_number,
                         source_buyer_id, order_type, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B2B_INCOMING', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B2B_INCOMING', ?, ?)
                 `).run(
                     userId,
                     pur.user_id,
@@ -133,7 +133,7 @@ const syncIncomingCustomerPurchases = async (user) => {
                     now
                 );
 
-                const newOrderId = insertRes.lastInsertRowid;
+                const newOrderId = insertRes.lastInsertRowid || insertRes.id;
 
                 if (purchaseItems.length > 0) {
                     const itemStmt = db.prepare(`
@@ -142,7 +142,7 @@ const syncIncomingCustomerPurchases = async (user) => {
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     `);
                     for (const item of purchaseItems) {
-                        itemStmt.run(
+                        await itemStmt.run(
                             newOrderId,
                             item.product_name || item.item_name || item.name || 'Ordered Product',
                             item.sku || null,

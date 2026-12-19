@@ -43,6 +43,7 @@ const allowedOrigins = [
   'https://api-test.cliksbusiness.com',
   'https://test-cliks.beta-softnet.com',
   'https://cliks.beta-softnet.com',
+  'https://accounts.beta-softnet.com',
   'https://cliksbusiness.com/',
   'https://www.cliksbusiness.com/',
   'https://cliksbusiness.com',

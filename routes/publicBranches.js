@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const db = require('../db');
+const db = require('../db/connection');
 const branchController = require('../controllers/branchController');
 const { sendError } = require('../utils/response');
 

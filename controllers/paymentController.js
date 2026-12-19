@@ -664,6 +664,9 @@ const paymentController = {
         const amount = req.body?.amount || req.query?.amount || req.body?.order_amount || req.query?.order_amount;
         const orderId = req.body?.orderId || req.query?.orderId || req.body?.order_id || req.query?.order_id;
         const currency = req.body?.currency || req.query?.currency || 'INR';
+        const planName = req.body?.planName || req.body?.plan_name || '';
+        const addons = Array.isArray(req.body?.addons) ? req.body.addons : [];
+        const gstAmount = req.body?.gstAmount !== undefined ? Number(req.body.gstAmount) : undefined;
         if (!amount) return sendError(res, 'Amount is required', 400);
 
         try {
@@ -672,10 +675,17 @@ const paymentController = {
             const isProd = process.env.CASHFREE_ENV === 'production';
             const apiDomain = isProd ? 'api.cashfree.com' : 'sandbox.cashfree.com';
 
+            const addonSummary = addons
+                .map(a => `${a.name || a.id} x${a.quantity || 1}`)
+                .join(', ');
+
             const payload = {
                 order_id: orderId || `ORDER_${Date.now()}`,
                 order_amount: parseFloat(amount),
                 order_currency: currency || 'INR',
+                ...(planName ? {
+                    order_note: `Plan: ${planName}${addonSummary ? ` | Add-ons: ${addonSummary}` : ''}${gstAmount !== undefined ? ` | GST(18%): ${gstAmount}` : ''}`.slice(0, 250)
+                } : {}),
                 customer_details: {
                     customer_id: `CUST_${req.user?.id || 'GUEST'}`,
                     customer_phone: (req.user?.phone || '9999999999').replace(/\D/g, '').slice(-10),

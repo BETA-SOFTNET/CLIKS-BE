@@ -35,7 +35,7 @@ const getSettings = async (req, res) => {
       settings.receiptPrinterSize = settings.receipt_printer_size;
       settings.pos_kiosk_pin = lRow.pos_kiosk_pin || '1234';
       settings.posKioskPin = settings.pos_kiosk_pin;
-      settings.pos_kiosk_enabled = lRow.pos_kiosk_enabled !== undefined ? Boolean(lRow.pos_kiosk_enabled) : true;
+      settings.pos_kiosk_enabled = lRow.pos_kiosk_enabled !== undefined ? Boolean(lRow.pos_kiosk_enabled) : false;
       settings.posKioskEnabled = settings.pos_kiosk_enabled;
       settings.pos_allow_credit = lRow.pos_allow_credit !== undefined ? Boolean(lRow.pos_allow_credit) : true;
       settings.posAllowCredit = settings.pos_allow_credit;
@@ -60,7 +60,7 @@ const getSettings = async (req, res) => {
       settings.receiptPrinterSize = settings.receipt_printer_size;
       settings.pos_kiosk_pin = settings.pos_kiosk_pin || '1234';
       settings.posKioskPin = settings.pos_kiosk_pin;
-      settings.pos_kiosk_enabled = settings.pos_kiosk_enabled !== undefined ? Boolean(settings.pos_kiosk_enabled) : true;
+      settings.pos_kiosk_enabled = settings.pos_kiosk_enabled !== undefined ? Boolean(settings.pos_kiosk_enabled) : false;
       settings.posKioskEnabled = settings.pos_kiosk_enabled;
       settings.pos_allow_credit = settings.pos_allow_credit !== undefined ? Boolean(settings.pos_allow_credit) : true;
       settings.posAllowCredit = settings.pos_allow_credit;
@@ -113,7 +113,7 @@ const updateSettings = async (req, res) => {
       const posKioskPinVal = String(incoming.posKioskPin || incoming.pos_kiosk_pin || (existingL ? existingL.pos_kiosk_pin : '1234') || '1234');
       const posKioskEnabledVal = (incoming.posKioskEnabled !== undefined || incoming.pos_kiosk_enabled !== undefined)
         ? ((incoming.posKioskEnabled ?? incoming.pos_kiosk_enabled) ? 1 : 0)
-        : (existingL && existingL.pos_kiosk_enabled !== undefined ? existingL.pos_kiosk_enabled : 1);
+        : (existingL && existingL.pos_kiosk_enabled !== undefined ? existingL.pos_kiosk_enabled : 0);
       const posAllowCreditVal = (incoming.posAllowCredit !== undefined || incoming.pos_allow_credit !== undefined)
         ? ((incoming.posAllowCredit ?? incoming.pos_allow_credit) ? 1 : 0)
         : (existingL && existingL.pos_allow_credit !== undefined ? existingL.pos_allow_credit : 1);
@@ -140,7 +140,7 @@ const updateSettings = async (req, res) => {
         await db.prepare("ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_pin TEXT DEFAULT '1234'").run();
       } catch (e) {}
       try {
-        await db.prepare('ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 1').run();
+        await db.prepare('ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 0').run();
       } catch (e) {}
       try {
         await db.prepare('ALTER TABLE business_loyalty_settings ADD COLUMN pos_allow_credit INTEGER DEFAULT 1').run();

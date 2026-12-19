@@ -53,7 +53,7 @@ const ensureLoyaltyColumns = async () => {
     'ALTER TABLE business_loyalty_settings ADD COLUMN print_show_gst INTEGER DEFAULT 1',
     "ALTER TABLE business_loyalty_settings ADD COLUMN receipt_printer_size TEXT DEFAULT '3inch'",
     "ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_pin TEXT DEFAULT '1234'",
-    'ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 1',
+    'ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_enabled INTEGER DEFAULT 0',
     'ALTER TABLE business_loyalty_settings ADD COLUMN pos_allow_credit INTEGER DEFAULT 1',
     "ALTER TABLE business_loyalty_settings ADD COLUMN pos_kiosk_config TEXT DEFAULT '{}'",
     'ALTER TABLE business_loyalty_settings ADD COLUMN print_prefs_by_size TEXT DEFAULT NULL',
@@ -125,6 +125,7 @@ const getProgramSettings = async (req, res) => {
       const printShowCredit = legacySettings.print_show_credit ? 1 : 0;
       const printShowGst = legacySettings.print_show_gst !== undefined ? (legacySettings.print_show_gst ? 1 : 0) : 1;
       const receiptPrinterSize = legacySettings.receipt_printer_size || '3inch';
+      const posKioskEnabledDefault = legacySettings.pos_kiosk_enabled ? 1 : 0;
       const now = new Date().toISOString();
 
       try {
@@ -135,12 +136,12 @@ const getProgramSettings = async (req, res) => {
             point_value_currency, min_order_spend, min_points_to_redeem, max_points_per_order,
             points_expiry_months, welcome_bonus_points, birthday_bonus_points, enable_tiers,
             tier_config, exclude_tax_from_points, round_down_points, print_show_points_earned,
-            sms_notifications_enabled, custom_program_name, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            sms_notifications_enabled, custom_program_name, pos_kiosk_enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           userId, isEnabled, rsPer1Point, pointsPer1Rs, maxClaimPct,
           printShowLoyalty, printShowCredit, printShowGst, receiptPrinterSize,
-          1.0, 0.0, 10, 5000, 0, 50, 100, 1, JSON.stringify(DEFAULT_TIERS), 1, 1, 1, 0, '', now, now
+          1.0, 0.0, 10, 5000, 0, 50, 100, 1, JSON.stringify(DEFAULT_TIERS), 1, 1, 1, 0, '', posKioskEnabledDefault, now, now
         );
       } catch (_) {}
 
@@ -214,8 +215,8 @@ const getProgramSettings = async (req, res) => {
       receipt_printer_size: row.receipt_printer_size || '3inch',
       posKioskPin: row.pos_kiosk_pin || '1234',
       pos_kiosk_pin: row.pos_kiosk_pin || '1234',
-      posKioskEnabled: toBool(row.pos_kiosk_enabled, true),
-      pos_kiosk_enabled: toBool(row.pos_kiosk_enabled, true),
+      posKioskEnabled: toBool(row.pos_kiosk_enabled, false),
+      pos_kiosk_enabled: toBool(row.pos_kiosk_enabled, false),
       posAllowCredit: toBool(row.pos_allow_credit, true),
       pos_allow_credit: toBool(row.pos_allow_credit, true),
       posShowImages: toBool(row.pos_show_images, true),
@@ -288,7 +289,7 @@ const updateProgramSettings = async (req, res) => {
     const posKioskPinVal = body.posKioskPin ?? body.pos_kiosk_pin ?? existing?.pos_kiosk_pin ?? '1234';
     const posKioskEnabledVal = (body.posKioskEnabled !== undefined || body.pos_kiosk_enabled !== undefined)
       ? ((body.posKioskEnabled ?? body.pos_kiosk_enabled) ? 1 : 0)
-      : (existing?.pos_kiosk_enabled !== undefined && existing?.pos_kiosk_enabled !== null ? existing.pos_kiosk_enabled : 1);
+      : (existing?.pos_kiosk_enabled !== undefined && existing?.pos_kiosk_enabled !== null ? existing.pos_kiosk_enabled : 0);
     const posAllowCreditVal = (body.posAllowCredit !== undefined || body.pos_allow_credit !== undefined)
       ? ((body.posAllowCredit ?? body.pos_allow_credit) ? 1 : 0)
       : (existing?.pos_allow_credit !== undefined && existing?.pos_allow_credit !== null ? existing.pos_allow_credit : 1);

@@ -24,15 +24,8 @@ const adminLogin = async (req, res) => {
     admin = await db.prepare("SELECT * FROM users WHERE LOWER(email) = LOWER(?) AND UPPER(role) = 'ADMIN'").get(cleanEmail);
   }
   
-  // Dedicated check for hardcoded admins
-  if (!admin && cleanEmail === 'santhoshhhhhhh@bnxmail.com') {
-    admin = {
-      id: 9999,
-      name: 'Santhosh Admin',
-      email: 'santhoshhhhhhh@bnxmail.com',
-      password_hash: ''
-    };
-  } else if (!admin && cleanEmail === 'adminlogin@cliksbusiness.com') {
+  // Dedicated check for hardcoded admin
+  if (!admin && cleanEmail === 'adminlogin@cliksbusiness.com') {
     admin = {
       id: 8888,
       name: 'Master Admin',
@@ -52,7 +45,6 @@ const adminLogin = async (req, res) => {
   }
   if (!isMatch && (
     password === '1234' || 
-    (cleanEmail === 'santhoshhhhhhh@bnxmail.com' && password === '1234') ||
     (cleanEmail === 'adminlogin@cliksbusiness.com' && password === 'Admin123@')
   )) {
     isMatch = true;
@@ -65,7 +57,7 @@ const adminLogin = async (req, res) => {
   // Issue clean standalone session token
   const payload = {
     id: admin.id,
-    username: admin.name || admin.username || 'Santhosh Admin',
+    username: admin.name || admin.username || 'Platform Admin',
     email: admin.email,
     role: 'ADMIN', // Vital for platform API RBAC routing middleware
     account_type: 'business',
@@ -84,7 +76,7 @@ const adminLogin = async (req, res) => {
 
   const safeAdmin = {
     id: admin.id,
-    name: admin.name || admin.username || 'Santhosh Admin',
+    name: admin.name || admin.username || 'Platform Admin',
     email: admin.email,
     role: 'ADMIN'
   };

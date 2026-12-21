@@ -256,8 +256,8 @@ const productController = {
                 }
             }
             if (search) {
-                whereClause += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ?)`;
-                whereParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+                whereClause += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ? OR p.attributes LIKE ?)`;
+                whereParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
             }
 
             let query = '';

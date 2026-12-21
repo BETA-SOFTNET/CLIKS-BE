@@ -5,6 +5,15 @@ const { sendSuccess, sendError } = require('../utils/response');
 
 const BNX_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@bnxmail\.com$/i;
 
+let pairsColReady = false;
+const ensurePairsColumn = async () => {
+  if (pairsColReady) return;
+  try {
+    await db.prepare("ALTER TABLE split_tickets ADD COLUMN pairs TEXT DEFAULT '[]'").run();
+  } catch (e) {}
+  pairsColReady = true;
+};
+
 // Helper to normalize participant objects and guarantee backward compatibility
 const normalizeParticipant = (p, defaultRole = 'viewer', defaultStatus = 'pending', isAdmin = false) => {
   if (typeof p === 'string') {
@@ -33,6 +42,7 @@ const normalizeParticipant = (p, defaultRole = 'viewer', defaultStatus = 'pendin
 // ── GET / ─────────────────────────────────────────────────────────────────────
 const getSplitExpenses = async (req, res) => {
   try {
+    await ensurePairsColumn();
     const userEmail = (req.user?.email || '').toLowerCase();
     const userId = req.user?.id;
     const allTickets = await db.prepare("SELECT * FROM split_tickets ORDER BY created_at DESC").all();
@@ -77,6 +87,12 @@ const getSplitExpenses = async (req, res) => {
         });
       } catch (e) {
         ticket.participants = [];
+      }
+      try {
+        const parsedPairs = JSON.parse(ticket.pairs || '[]');
+        ticket.pairs = Array.isArray(parsedPairs) ? parsedPairs : [];
+      } catch (e) {
+        ticket.pairs = [];
       }
       ticket.currencySymbol = ticket.currency_symbol;
       delete ticket.currency_symbol;
@@ -810,6 +826,104 @@ const deleteParticipant = async (req, res) => {
   }
 };
 
+const hasTicketAccess = (ticket, user) => {
+  if (!ticket || !user) return false;
+  if (ticket.user_id == user.id) return true;
+  const userEmail = (user.email || '').toLowerCase();
+  const uName = (user.username || user.name || '').toLowerCase();
+  try {
+    const parts = JSON.parse(ticket.participants || '[]');
+    return parts.some(p => {
+      const pEmail = (typeof p === 'string' ? (p.match(/\(([^)]+@bnxmail\.com)\)/i)?.[1] || (p.includes('@') ? p : '')) : (p.email || '')).toLowerCase();
+      const pName = (typeof p === 'string' ? p.replace(/\s*\([^)]+\)/, '').trim() : (p.name || '')).toLowerCase();
+      return (pEmail && pEmail === userEmail) || (uName && pEmail && pEmail === `${uName}@bnxmail.com`) || (uName && pName && pName === uName);
+    });
+  } catch (e) {
+    return false;
+  }
+};
+
+const normalizePairsList = (rawPairs) => {
+  if (!Array.isArray(rawPairs)) return [];
+  return rawPairs
+    .filter(p => p && Array.isArray(p.members) && p.members.length >= 2)
+    .map((p, idx) => {
+      const members = [...new Set(p.members.map(m => String(m).trim()).filter(Boolean))];
+      const handler = members.includes(String(p.handler || '').trim()) ? String(p.handler).trim() : members[0];
+      return {
+        id: p.id ? String(p.id) : `pair-${Date.now()}-${idx}`,
+        name: (p.name ? String(p.name).trim() : '') || `${handler}'s Pair (${members.length})`,
+        handler,
+        members
+      };
+    })
+    .filter(p => p.members.length >= 2);
+};
+
+// PUT /split-expenses/:id/pairs
+const updatePairs = async (req, res) => {
+  try {
+    await ensurePairsColumn();
+    const { id } = req.params;
+    const ticket = await db.prepare('SELECT * FROM split_tickets WHERE id = ?').get(id);
+    if (!ticket) return sendError(res, 'Split ticket not found', 404, 'NOT_FOUND');
+    if (!hasTicketAccess(ticket, req.user)) return sendError(res, 'Access denied', 403, 'FORBIDDEN');
+
+    const normalized = normalizePairsList(req.body?.pairs);
+    const now = new Date().toISOString();
+    await db.prepare('UPDATE split_tickets SET pairs = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(normalized), now, id);
+    return sendSuccess(res, { id: ticket.id, pairs: normalized }, 'Split pairs updated successfully');
+  } catch (error) {
+    console.error('Error updating split pairs:', error);
+    return sendError(res, error.message, 500);
+  }
+};
+
+// POST /split-expenses/:id/pairs
+const addPair = async (req, res) => {
+  try {
+    await ensurePairsColumn();
+    const { id } = req.params;
+    const ticket = await db.prepare('SELECT * FROM split_tickets WHERE id = ?').get(id);
+    if (!ticket) return sendError(res, 'Split ticket not found', 404, 'NOT_FOUND');
+    if (!hasTicketAccess(ticket, req.user)) return sendError(res, 'Access denied', 403, 'FORBIDDEN');
+
+    const candidate = normalizePairsList([req.body]);
+    if (candidate.length === 0) return sendError(res, 'At least 2 members are required for a pair/combine', 400, 'BAD_REQUEST');
+
+    let existing = [];
+    try { existing = JSON.parse(ticket.pairs || '[]'); } catch (e) {}
+    const updated = [...(Array.isArray(existing) ? existing : []), candidate[0]];
+    const now = new Date().toISOString();
+    await db.prepare('UPDATE split_tickets SET pairs = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(updated), now, id);
+    return sendSuccess(res, { id: ticket.id, pair: candidate[0], pairs: updated }, 'Split pair added successfully', 201);
+  } catch (error) {
+    console.error('Error adding split pair:', error);
+    return sendError(res, error.message, 500);
+  }
+};
+
+// DELETE /split-expenses/:id/pairs/:pairId
+const deletePair = async (req, res) => {
+  try {
+    await ensurePairsColumn();
+    const { id, pairId } = req.params;
+    const ticket = await db.prepare('SELECT * FROM split_tickets WHERE id = ?').get(id);
+    if (!ticket) return sendError(res, 'Split ticket not found', 404, 'NOT_FOUND');
+    if (!hasTicketAccess(ticket, req.user)) return sendError(res, 'Access denied', 403, 'FORBIDDEN');
+
+    let existing = [];
+    try { existing = JSON.parse(ticket.pairs || '[]'); } catch (e) {}
+    const updated = (Array.isArray(existing) ? existing : []).filter(p => String(p.id) !== String(pairId));
+    const now = new Date().toISOString();
+    await db.prepare('UPDATE split_tickets SET pairs = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(updated), now, id);
+    return sendSuccess(res, { id: ticket.id, pairs: updated }, 'Split pair removed successfully');
+  } catch (error) {
+    console.error('Error removing split pair:', error);
+    return sendError(res, error.message, 500);
+  }
+};
+
 module.exports = {
   getSplitExpenses,
   createSplitExpense,
@@ -828,5 +942,8 @@ module.exports = {
   deleteParticipant,
   respondInvite,
   updateMemberRole,
-  inviteMember
+  inviteMember,
+  updatePairs,
+  addPair,
+  deletePair
 };

@@ -18,7 +18,10 @@ const {
   uploadAttachment,
   respondInvite,
   updateMemberRole,
-  inviteMember
+  inviteMember,
+  updatePairs,
+  addPair,
+  deletePair
 } = require('../controllers/splitExpenseController');
 
 // ── Summary / helper routes (must be before /:id) ────────────────────────────
@@ -84,5 +87,10 @@ router.delete('/:id/expenses/:expenseId', deleteExpense);
 
 // PATCH  /split-expenses/:id/expenses/:expenseId               — Update an expense item in a split ticket
 router.patch('/:id/expenses/:expenseId', updateExpense);
+
+// ── Pair / Combine sub-routes ─────────────────────────────────────────────────
+router.put('/:id/pairs', updatePairs);
+router.post('/:id/pairs', addPair);
+router.delete('/:id/pairs/:pairId', deletePair);
 
 module.exports = router;

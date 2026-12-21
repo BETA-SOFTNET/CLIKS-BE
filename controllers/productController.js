@@ -17,6 +17,8 @@ const ensureProductQueryColumns = async () => {
         "ALTER TABLE business_products ADD COLUMN stock_status TEXT DEFAULT 'In Stock'",
         'ALTER TABLE business_products ADD COLUMN hsn_code TEXT',
         'ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL',
+        "ALTER TABLE business_products ADD COLUMN attributes TEXT DEFAULT '[]'",
+        "ALTER TABLE product_categories ADD COLUMN attribute_templates TEXT DEFAULT '[]'",
         'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5'
     ];
     for (const sql of alters) {
@@ -57,6 +59,9 @@ const productController = {
         const raw_materials = req.body.raw_materials !== undefined
             ? (typeof req.body.raw_materials === 'string' ? req.body.raw_materials : JSON.stringify(req.body.raw_materials))
             : (req.body.rawMaterials !== undefined ? (typeof req.body.rawMaterials === 'string' ? req.body.rawMaterials : JSON.stringify(req.body.rawMaterials)) : null);
+        const attributesJson = req.body.attributes !== undefined
+            ? (typeof req.body.attributes === 'string' ? req.body.attributes : JSON.stringify(Array.isArray(req.body.attributes) ? req.body.attributes : []))
+            : '[]';
 
         const rawHasWarranty = has_warranty || warrantyDetails || 'No';
         const isWarrantyYes = rawHasWarranty === 'Yes' || rawHasWarranty === true || String(rawHasWarranty).toLowerCase() === 'yes';
@@ -99,20 +104,21 @@ const productController = {
         try {
             const now = new Date().toISOString();
             let result;
+            try { await ensureProductQueryColumns(); } catch (_) {}
             try {
                 result = await db.prepare(`
                     INSERT INTO business_products (
                         user_id, name, display_name, short_name, sku, category, brand, product_type, unit, primary_unit, secondary_unit, conversion_rate, status, stock_status, quantity, low_stock_threshold,
                         purchase_price, selling_price, wholesale_price, dealer_price, mrp, discount_percentage, discount, barcode, serial_number, batch_number, expiry_date,
                         tax_percentage, gst_percentage, tax_type, warehouse_id, warehouse, hsn_code, has_warranty, warranty_period, min_stock, reorder_level, damaged_stock, expired_stock, is_perishable, rack_number, rack_location, shelf_number, bin_number, zone,
-                        item_role, group_id, subgroup_id, is_group_product, is_weighted, raw_materials, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'In Stock', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_role, group_id, subgroup_id, is_group_product, is_weighted, raw_materials, attributes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'In Stock', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `).run(
                     req.user.id, name, resolvedDisplayName, resolvedShortName, sku || null, category || null, resolvedBrand, resolvedProductType, resolvedUnit, resolvedPrimaryUnit, resolvedSecondaryUnit, resolvedConversionRate, quantity || 0, low_stock_threshold || 5,
                     purchase_price || 0, selling_price || 0, resolvedWholesalePrice, resolvedDealerPrice, resolvedMrp, resolvedDiscount, resolvedDiscount, resolvedBarcode, serial_number || null,
                     batch_number || null, expiry_date || null, resolvedTax, resolvedTax, resolvedTaxType, resolvedWarehouseId, resolvedWarehouse,
                     resolvedHsn, finalHasWarranty, finalWarrantyPeriod, min_stock || 0, reorder_level || 0, damaged_stock || 0, expired_stock || 0, is_perishable ? 1 : 0, resolvedRackNumber, resolvedRackLocation, req.body.shelf_number || null, req.body.bin_number || null, req.body.zone || null,
-                    req.body.item_role || 'standard', req.body.group_id || null, req.body.subgroup_id || null, is_group_product, is_weighted, raw_materials, now, now
+                    req.body.item_role || 'standard', req.body.group_id || null, req.body.subgroup_id || null, is_group_product, is_weighted, raw_materials, attributesJson, now, now
                 );
             } catch (insertError) {
                 if (String(insertError?.message || '').toLowerCase().includes('unique')) {
@@ -492,6 +498,9 @@ const productController = {
             const raw_materials = body.raw_materials !== undefined 
                 ? (typeof body.raw_materials === 'string' ? body.raw_materials : JSON.stringify(body.raw_materials))
                 : (body.rawMaterials !== undefined ? (typeof body.rawMaterials === 'string' ? body.rawMaterials : JSON.stringify(body.rawMaterials)) : (product.raw_materials || null));
+            const attributesJson = body.attributes !== undefined
+                ? (typeof body.attributes === 'string' ? body.attributes : JSON.stringify(Array.isArray(body.attributes) ? body.attributes : []))
+                : (product.attributes || '[]');
 
             const targetId = product.id;
             const resolvedWarehouseId = product_type === 'service' ? null : (warehouse_id || 'Main Godown');
@@ -507,7 +516,7 @@ const productController = {
                         serial_number = ?, batch_number = ?, expiry_date = ?, tax_percentage = ?, gst_percentage = ?, tax_type = ?,
                         warehouse_id = ?, warehouse = ?, hsn_code = ?, has_warranty = ?, warranty_period = ?,
                         min_stock = ?, reorder_level = ?, damaged_stock = ?, expired_stock = ?, rack_number = ?, rack_location = ?, shelf_number = ?, bin_number = ?, zone = ?,
-                        item_role = ?, group_id = ?, subgroup_id = ?, is_group_product = ?, raw_materials = ?, updated_at = ?
+                        item_role = ?, group_id = ?, subgroup_id = ?, is_group_product = ?, raw_materials = ?, attributes = ?, updated_at = ?
                     WHERE id = ? AND user_id = ?
                 `).run(
                     name, display_name || null, short_name || null, sku || null, category || null, brand || null, product_type || 'product', unit, primary_unit || 'pcs', secondary_unit || 'box', conversion_rate || 1, status || 'active', newStockStatus,
@@ -515,7 +524,7 @@ const productController = {
                     barcode || null, serial_number || null, batch_number || null, expiry_date || null,
                     resolvedTax, gst_percentage || 18, tax_type || 'inclusive', resolvedWarehouseId, resolvedWarehouse, resolvedHsn, has_warranty, warranty_period || null,
                     min_stock || 0, reorder_level || 0, damaged_stock || 0, expired_stock || 0, resolvedRackNumber, resolvedRackLocation, shelf_number || null, bin_number || null, zone || null,
-                    item_role, group_id, subgroup_id, is_group_product, raw_materials, new Date().toISOString(), targetId, req.user.id
+                    item_role, group_id, subgroup_id, is_group_product, raw_materials, attributesJson, new Date().toISOString(), targetId, req.user.id
                 );
             } catch (sqlErr) {
                 console.error('[Product Controller] Update product error, attempting migration and retry:', sqlErr);
@@ -979,7 +988,7 @@ const productController = {
 
     // 17. Categories
     createCategory: async (req, res) => {
-        const { category_name, parent_id, description, image_url, icon, product_ids } = req.body || {};
+        const { category_name, parent_id, description, image_url, icon, product_ids, attribute_templates } = req.body || {};
         if (!category_name || !String(category_name).trim()) return sendError(res, 'Category name is required', 400);
         
         try {
@@ -989,6 +998,7 @@ const productController = {
             try { await db.prepare("ALTER TABLE product_categories ADD COLUMN parent_id INTEGER DEFAULT NULL").run(); } catch (_) {}
             try { await db.prepare("ALTER TABLE product_categories ADD COLUMN is_active INTEGER DEFAULT 1").run(); } catch (_) {}
             try { await db.prepare("ALTER TABLE product_categories ADD COLUMN description TEXT DEFAULT NULL").run(); } catch (_) {}
+            try { await db.prepare("ALTER TABLE product_categories ADD COLUMN attribute_templates TEXT DEFAULT '[]'").run(); } catch (_) {}
 
             // Prevent duplicate group/subgroup names within company scope
             const trimmedName = String(category_name).trim();
@@ -1009,10 +1019,13 @@ const productController = {
             }
 
             const now = new Date().toISOString();
+            const attrTemplatesJson = attribute_templates !== undefined
+                ? (typeof attribute_templates === 'string' ? attribute_templates : JSON.stringify(Array.isArray(attribute_templates) ? attribute_templates : []))
+                : '[]';
             const result = await db.prepare(`
-                INSERT INTO product_categories (user_id, category_name, parent_id, description, image_url, icon, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-            `).run(req.user.id, trimmedName, parentVal, description || null, image_url || null, icon || null, now);
+                INSERT INTO product_categories (user_id, category_name, parent_id, description, image_url, icon, attribute_templates, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+            `).run(req.user.id, trimmedName, parentVal, description || null, image_url || null, icon || null, attrTemplatesJson, now);
 
             const newCategoryId = result.lastInsertRowid;
 
@@ -1153,8 +1166,9 @@ const productController = {
 
     updateCategory: async (req, res) => {
         const { categoryId } = req.params;
-        const { category_name, parent_id, description, image_url, icon, is_active, product_ids } = req.body || {};
+        const { category_name, parent_id, description, image_url, icon, is_active, product_ids, attribute_templates } = req.body || {};
         try {
+            try { await db.prepare("ALTER TABLE product_categories ADD COLUMN attribute_templates TEXT DEFAULT '[]'").run(); } catch (_) {}
             const existing = await db.prepare('SELECT * FROM product_categories WHERE id = ? AND user_id = ?').get(categoryId, req.user.id);
             if (!existing) return sendError(res, 'Category not found', 404);
 
@@ -1164,6 +1178,9 @@ const productController = {
             const descVal = description !== undefined ? description : existing.description;
             const imgVal = image_url !== undefined ? image_url : existing.image_url;
             const iconVal = icon !== undefined ? icon : existing.icon;
+            const attrTemplatesJson = attribute_templates !== undefined
+                ? (typeof attribute_templates === 'string' ? attribute_templates : JSON.stringify(Array.isArray(attribute_templates) ? attribute_templates : []))
+                : (existing.attribute_templates || '[]');
             const now = new Date().toISOString();
 
             // Check duplicate if name changed
@@ -1192,9 +1209,9 @@ const productController = {
 
             await db.prepare(`
                 UPDATE product_categories 
-                SET category_name = ?, parent_id = ?, description = ?, image_url = ?, icon = ?, is_active = ?
+                SET category_name = ?, parent_id = ?, description = ?, image_url = ?, icon = ?, attribute_templates = ?, is_active = ?
                 WHERE id = ? AND user_id = ?
-            `).run(trimmedName, parentVal, descVal, imgVal, iconVal, activeVal, categoryId, req.user.id);
+            `).run(trimmedName, parentVal, descVal, imgVal, iconVal, attrTemplatesJson, activeVal, categoryId, req.user.id);
 
             // Handle product assignments if product_ids array is provided
             if (Array.isArray(product_ids)) {
@@ -1515,7 +1532,8 @@ const productController = {
             'dealer_price REAL DEFAULT 0', 'mrp REAL DEFAULT 0', 'discount_percentage REAL DEFAULT 0',
             'discount REAL DEFAULT 0', "tax_type TEXT DEFAULT 'inclusive'", "primary_unit TEXT DEFAULT 'pcs'",
             "secondary_unit TEXT DEFAULT 'box'", 'conversion_rate REAL DEFAULT 1', 'rack_location TEXT',
-            'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL'
+            'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL',
+            "attributes TEXT DEFAULT '[]'"
         ];
         for (const col of extraCols) {
             try { await db.prepare(`ALTER TABLE business_products ADD COLUMN ${col}`).run(); } catch (_) {}
@@ -1534,8 +1552,8 @@ const productController = {
                         tax_percentage, gst_percentage, tax_type, warehouse_id, warehouse, hsn_code,
                         has_warranty, warranty_period, is_perishable, rack_number, rack_location,
                         shelf_number, bin_number, zone, item_role, group_id, subgroup_id,
-                        is_group_product, is_weighted, raw_materials, image_url, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_group_product, is_weighted, raw_materials, attributes, image_url, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `);
 
                 for (const item of products) {
@@ -1559,6 +1577,34 @@ const productController = {
                     const rawMaterialsVal = item.raw_materials !== undefined && item.raw_materials !== null && item.raw_materials !== ''
                         ? (typeof item.raw_materials === 'string' ? item.raw_materials : JSON.stringify(item.raw_materials))
                         : null;
+                    const attributesVal = (() => {
+                        const raw = item.attributes;
+                        if (raw === undefined || raw === null || raw === '') return '[]';
+                        if (Array.isArray(raw)) return JSON.stringify(raw);
+                        if (typeof raw === 'string') {
+                            const trimmed = raw.trim();
+                            if (!trimmed) return '[]';
+                            if (trimmed.startsWith('[')) {
+                                try {
+                                    const parsed = JSON.parse(trimmed);
+                                    return JSON.stringify(Array.isArray(parsed) ? parsed : []);
+                                } catch (_) {
+                                    return '[]';
+                                }
+                            }
+                            // Allow shorthand like "Size: XL; Color: Black" or "Size=XL | Color=Black"
+                            const parts = trimmed.split(/[;|]/).map(s => s.trim()).filter(Boolean);
+                            const arr = parts.map(part => {
+                                const sepIdx = part.includes(':') ? part.indexOf(':') : part.indexOf('=');
+                                if (sepIdx === -1) return null;
+                                const k = part.slice(0, sepIdx).trim();
+                                const v = part.slice(sepIdx + 1).trim();
+                                return (k && v) ? { key: k, value: v } : null;
+                            }).filter(Boolean);
+                            return JSON.stringify(arr);
+                        }
+                        return '[]';
+                    })();
                     const qty = toNum(item.quantity, 0);
                     const lowStockThreshold = toNum(item.low_stock_threshold, 5);
                     const resolvedStockStatus = toStr(item.stock_status, qty <= lowStockThreshold ? 'Low Stock' : 'In Stock');
@@ -1616,6 +1662,7 @@ const productController = {
                         toBoolInt(item.is_group_product),
                         toBoolInt(item.is_weighted),
                         rawMaterialsVal,
+                        attributesVal,
                         toStr(item.image_url, null),
                         toStr(item.created_at, now),
                         now

@@ -9,16 +9,44 @@
 
 const rateLimit = require('express-rate-limit');
 
+function getClientIp(req) {
+  const cfIp = req.headers && req.headers['cf-connecting-ip'];
+  if (cfIp && typeof cfIp === 'string') return cfIp.trim();
+  const xff = req.headers && req.headers['x-forwarded-for'];
+  if (xff && typeof xff === 'string') {
+    const first = xff.split(',')[0].trim();
+    if (first) return first;
+  }
+  return req.ip || 'unknown';
+}
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10,
+  max: 20,
+  skipSuccessfulRequests: true,
+  keyGenerator: getClientIp,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
     success: false,
     error: {
       code: 'TOO_MANY_REQUESTS',
-      message: 'Too many auth attempts. Please try again in 15 minutes.'
+      message: 'Too many failed auth attempts. Please try again in 15 minutes.'
+    }
+  }
+});
+
+const ssoLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 60,
+  keyGenerator: getClientIp,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: {
+      code: 'TOO_MANY_REQUESTS',
+      message: 'Too many SSO attempts. Please try again in a few minutes.'
     }
   }
 });
@@ -56,4 +84,4 @@ const globalLimiter = rateLimit({
   }
 });
 
-module.exports = { authLimiter, likeLimiter, globalLimiter };
+module.exports = { authLimiter, ssoLimiter, likeLimiter, globalLimiter };

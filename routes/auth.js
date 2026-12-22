@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { authLimiter } = require('../middleware/rateLimiter');
+const { authLimiter, ssoLimiter } = require('../middleware/rateLimiter');
 const asyncHandler = require('../utils/asyncHandler');
 const { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat } = require('../controllers/authController');
 
@@ -11,13 +11,13 @@ router.post('/register', authLimiter, asyncHandler(register));
 router.post('/login', authLimiter, asyncHandler(login));
 
 // GET & POST /auth/sso — SSO Login using BNX Token
-router.get('/sso', authLimiter, asyncHandler(ssoLogin));
-router.post('/sso', authLimiter, asyncHandler(ssoLogin));
-router.get('/sso-login', authLimiter, asyncHandler(ssoLogin));
-router.post('/sso-login', authLimiter, asyncHandler(ssoLogin));
+router.get('/sso', ssoLimiter, asyncHandler(ssoLogin));
+router.post('/sso', ssoLimiter, asyncHandler(ssoLogin));
+router.get('/sso-login', ssoLimiter, asyncHandler(ssoLogin));
+router.post('/sso-login', ssoLimiter, asyncHandler(ssoLogin));
 
 // POST /auth/refresh       — Refresh access token using a refresh token
-router.post('/refresh', authLimiter, asyncHandler(refresh));
+router.post('/refresh', ssoLimiter, asyncHandler(refresh));
 
 // POST /auth/logout        — Logout (revoke current refresh token)
 router.post('/logout', asyncHandler(logout));

@@ -141,9 +141,11 @@ router.get('/verify-gstin/:gstin', async (req, res) => {
     }
 
     const cleanGstin = gstin.trim().toUpperCase();
+    const env = mastersIndiaService.resolveEnvironment(req.query.environment);
+    const cacheKey = `${env}:${cleanGstin}`;
 
     // 1. Check in-memory cache first (prevents redundant API costs/calls)
-    const cached = gstinCache.get(cleanGstin);
+    const cached = gstinCache.get(cacheKey);
     if (cached && (Date.now() - cached.timestamp < GSTIN_CACHE_TTL_MS)) {
       return sendSuccess(res, cached.data, 'GSTIN verified successfully (cached)');
     }
@@ -154,33 +156,44 @@ router.get('/verify-gstin/:gstin', async (req, res) => {
       return sendError(res, 'GSTIN verification rate limit exceeded (maximum 15 lookups per minute). Please wait a moment before trying again.', 429);
     }
 
-    const rawResult = await mastersIndiaService.searchGstin(cleanGstin);
+    const rawResult = await mastersIndiaService.searchGstin(cleanGstin, {
+      userId: req.user?.id || 'system',
+      userGstin: cleanGstin,
+      environment: env
+    });
 
-    // Masters India returns payload in either `data` or root
-    const data = rawResult.data || rawResult.results || rawResult;
+    if (rawResult?.results?.status === 'Failed' || (rawResult?.results?.code && Number(rawResult.results.code) !== 200)) {
+      return sendError(res, rawResult.results.errorMessage || 'Failed to fetch GSTIN details', 400);
+    }
 
-    const pradrAddr = data.pradr?.addr || {};
-    const formattedAddr = formatAddress(pradrAddr);
-    const regType = data.dty || (data.ctb ? 'Regular' : 'Regular');
+    // Support both e-Invoicing get-gstin-details (results.message) and Common API (data.pradr)
+    const msg = rawResult?.results?.message || rawResult?.data || rawResult?.results || rawResult || {};
+    const pradrAddr = msg.pradr?.addr || {};
+    const eInvAddrParts = [msg.AddrFlno, msg.AddrBno, msg.AddrBnm, msg.AddrSt]
+      .map(s => (s ? String(s).trim() : ''))
+      .filter(Boolean)
+      .join(', ');
+    const formattedAddr = eInvAddrParts || formatAddress(pradrAddr) || '';
+    const regType = msg.TxpType || msg.dty || (msg.ctb ? 'Regular' : 'REG');
 
     const result = {
-      gstin: data.gstin || cleanGstin,
-      legalName: data.lgnm || data.tradeNam || '',
-      tradeName: data.tradeNam || data.lgnm || '',
-      status: data.sts || 'Active',
+      gstin: msg.Gstin || msg.gstin || cleanGstin,
+      legalName: msg.LegalName || msg.lgnm || msg.TradeName || msg.tradeNam || '',
+      tradeName: msg.TradeName || msg.tradeNam || msg.LegalName || msg.lgnm || '',
+      status: msg.Status || msg.sts || 'Active',
+      blockStatus: msg.BlkStatus || 'U',
       registrationType: regType,
-      address: formattedAddr || '',
-      pincode: pradrAddr.pncd || '',
-      city: pradrAddr.loc || pradrAddr.dst || '',
+      address: formattedAddr,
+      pincode: msg.AddrPncd ? String(msg.AddrPncd) : (pradrAddr.pncd ? String(pradrAddr.pncd) : ''),
+      city: msg.AddrLoc || pradrAddr.loc || pradrAddr.dst || '',
       state: pradrAddr.stcd || '',
-      stateCode: cleanGstin.slice(0, 2),
-      ctb: data.ctb || '',
-      einvoiceStatus: data.einvoiceStatus || 'No',
-      raw: data
+      stateCode: msg.StateCode ? String(msg.StateCode).padStart(2, '0') : cleanGstin.slice(0, 2),
+      ctb: msg.ctb || '',
+      raw: msg
     };
 
     // Store in cache
-    gstinCache.set(cleanGstin, {
+    gstinCache.set(cacheKey, {
       timestamp: Date.now(),
       data: result
     });

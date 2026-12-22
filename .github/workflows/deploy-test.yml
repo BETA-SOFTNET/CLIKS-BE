@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Sync Cashfree Envs & Trigger Coolify deployment for BE (test)
+      - name: Sync Payment, GST Compliance Envs & Trigger Coolify deployment for BE (test)
         env:
           COOLIFY_URL: ${{ secrets.TEST_BE_COOLIFY_URL }}
           COOLIFY_UUID: ${{ secrets.TEST_BE_COOLIFY_UUID }}
@@ -18,6 +18,11 @@ jobs:
           CASHFREE_CLIENT_ID: ${{ secrets.CASHFREE_CLIENT_ID_TEST || secrets.CASHFREE_CLIENT_ID }}
           CASHFREE_SECRET_KEY: ${{ secrets.CASHFREE_SECRET_KEY_TEST || secrets.CASHFREE_SECRET_KEY }}
           CASHFREE_ENV: sandbox
+          MASTERS_INDIA_ENV: sandbox
+          MASTERS_INDIA_SANDBOX_USER: ${{ secrets.MASTERS_INDIA_SANDBOX_USER }}
+          MASTERS_INDIA_SANDBOX_PASSWORD: ${{ secrets.MASTERS_INDIA_SANDBOX_PASSWORD }}
+          GST_CREDENTIAL_ENCRYPTION_KEY_V1: ${{ secrets.GST_CREDENTIAL_ENCRYPTION_KEY_V1 }}
+          GST_CREDENTIAL_KEY_VERSION: ${{ secrets.GST_CREDENTIAL_KEY_VERSION || '1' }}
         run: |
           set -e
           URL=$(printf '%s' "$COOLIFY_URL" | tr -d '[:space:]' | sed 's:/*$::')
@@ -48,6 +53,11 @@ jobs:
           sync_coolify_env "CASHFREE_CLIENT_ID" "$(printf '%s' "$CASHFREE_CLIENT_ID" | tr -d '[:space:]')"
           sync_coolify_env "CASHFREE_SECRET_KEY" "$(printf '%s' "$CASHFREE_SECRET_KEY" | tr -d '[:space:]')"
           sync_coolify_env "CASHFREE_ENV" "$CASHFREE_ENV"
+          sync_coolify_env "MASTERS_INDIA_ENV" "$MASTERS_INDIA_ENV"
+          sync_coolify_env "MASTERS_INDIA_SANDBOX_USER" "$(printf '%s' "$MASTERS_INDIA_SANDBOX_USER" | tr -d '[:space:]')"
+          sync_coolify_env "MASTERS_INDIA_SANDBOX_PASSWORD" "$(printf '%s' "$MASTERS_INDIA_SANDBOX_PASSWORD" | tr -d '\r\n')"
+          sync_coolify_env "GST_CREDENTIAL_ENCRYPTION_KEY_V1" "$(printf '%s' "$GST_CREDENTIAL_ENCRYPTION_KEY_V1" | tr -d '[:space:]')"
+          sync_coolify_env "GST_CREDENTIAL_KEY_VERSION" "$(printf '%s' "$GST_CREDENTIAL_KEY_VERSION" | tr -d '[:space:]')"
 
           curl --fail --silent --show-error \
             --request POST \

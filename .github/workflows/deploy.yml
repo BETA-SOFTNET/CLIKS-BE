@@ -15,7 +15,7 @@ jobs:
     environment: production
 
     steps:
-      - name: Sync Cashfree Envs & Trigger Coolify deploy
+      - name: Sync Payment, GST Compliance Envs & Trigger Coolify deploy
         env:
           COOLIFY_URL: ${{ secrets.coolify_Cliks_Bus_BE_Prod_url }}
           COOLIFY_UUID: ${{ secrets.coolify_Cliks_Bus_BE_Prod_uuid }}
@@ -23,6 +23,11 @@ jobs:
           CASHFREE_CLIENT_ID: ${{ secrets.CASHFREE_CLIENT_ID_PROD || secrets.CASHFREE_CLIENT_ID }}
           CASHFREE_SECRET_KEY: ${{ secrets.CASHFREE_SECRET_KEY_PROD || secrets.CASHFREE_SECRET_KEY }}
           CASHFREE_ENV: production
+          MASTERS_INDIA_ENV: production
+          MASTERS_INDIA_PROD_USER: ${{ secrets.MASTERS_INDIA_PROD_USER }}
+          MASTERS_INDIA_PROD_PASSWORD: ${{ secrets.MASTERS_INDIA_PROD_PASSWORD }}
+          GST_CREDENTIAL_ENCRYPTION_KEY_V1: ${{ secrets.GST_CREDENTIAL_ENCRYPTION_KEY_V1 }}
+          GST_CREDENTIAL_KEY_VERSION: ${{ secrets.GST_CREDENTIAL_KEY_VERSION || '1' }}
         run: |
           set -e
           URL=$(printf '%s' "$COOLIFY_URL" | tr -d '[:space:]' | sed 's:/*$::')
@@ -53,6 +58,11 @@ jobs:
           sync_coolify_env "CASHFREE_CLIENT_ID" "$(printf '%s' "$CASHFREE_CLIENT_ID" | tr -d '[:space:]')"
           sync_coolify_env "CASHFREE_SECRET_KEY" "$(printf '%s' "$CASHFREE_SECRET_KEY" | tr -d '[:space:]')"
           sync_coolify_env "CASHFREE_ENV" "$CASHFREE_ENV"
+          sync_coolify_env "MASTERS_INDIA_ENV" "$MASTERS_INDIA_ENV"
+          sync_coolify_env "MASTERS_INDIA_PROD_USER" "$(printf '%s' "$MASTERS_INDIA_PROD_USER" | tr -d '[:space:]')"
+          sync_coolify_env "MASTERS_INDIA_PROD_PASSWORD" "$(printf '%s' "$MASTERS_INDIA_PROD_PASSWORD" | tr -d '\r\n')"
+          sync_coolify_env "GST_CREDENTIAL_ENCRYPTION_KEY_V1" "$(printf '%s' "$GST_CREDENTIAL_ENCRYPTION_KEY_V1" | tr -d '[:space:]')"
+          sync_coolify_env "GST_CREDENTIAL_KEY_VERSION" "$(printf '%s' "$GST_CREDENTIAL_KEY_VERSION" | tr -d '[:space:]')"
 
           response=$(curl -sS -w "\n%{http_code}" \
             -X POST \

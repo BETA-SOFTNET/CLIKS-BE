@@ -1443,4 +1443,243 @@ router.delete(['/drivers/:id', '/delivery-staff/:id', '/delivery-drivers/:id'], 
   }
 });
 
+const einvoiceSettingsController = require('../controllers/einvoiceSettingsController');
+const einvoiceIrnController = require('../controllers/einvoiceIrnController');
+const ewayBillIrnController = require('../controllers/ewayBillIrnController');
+const ewayBillExtendedController = require('../controllers/ewayBillExtendedController');
+const { validateEinvoiceDocument } = require('../utils/einvoiceValidator');
+
+// Phase 1: Per-GSTIN e-Invoicing & e-Way Bill Settings
+router.get('/settings', einvoiceSettingsController.getEinvoiceSettings);
+router.post('/settings/save-and-verify', einvoiceSettingsController.saveAndVerifyEinvoiceSettings);
+router.delete('/settings/:gstin', einvoiceSettingsController.deleteEinvoiceSetting);
+
+// Phases 3, 4 & 5: Generate IRN, Resolve Pending, Cancel IRN, Read & Bulk (Sandbox/Mock Only)
+router.post('/irn/generate', einvoiceIrnController.generateIrn);
+router.post('/irn/resolve-pending', einvoiceIrnController.resolvePendingIrn);
+router.post('/irn/:id/cancel', einvoiceIrnController.cancelIrn);
+router.get('/irn/by-irn/:irn', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getIrnByIrn({
+      userId: req.user.id,
+      gstin: req.query.gstin,
+      irn: req.params.irn,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data?.results || data, 'IRN details fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch IRN by IRN', 500);
+  }
+});
+router.post('/irn/bulk', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.generateIrnInBulk({
+      userId: req.user.id,
+      userGstin: req.body?.user_gstin,
+      einvoiceList: req.body?.einvoice_list || [],
+      environment: req.body?.environment
+    });
+    return sendSuccess(res, data, 'Bulk IRN request accepted');
+  } catch (err) {
+    return sendError(res, err.message || 'Bulk IRN failed', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.get('/irn/bulk/:requestId', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getBulkIrnResponse({
+      userId: req.user.id,
+      userGstin: req.query.user_gstin,
+      requestId: req.params.requestId,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data, 'Bulk IRN response fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch bulk IRN response', 500);
+  }
+});
+router.get('/irn/:id', einvoiceIrnController.getIrnTransaction);
+
+// Phase 6: IRN-Linked e-Way Bill (Generate by IRN, Update Part-B, Cancel EWB, Read by IRN)
+router.post('/ewb/generate-by-irn', ewayBillIrnController.generateEwbByIrn);
+router.get('/ewb/by-irn/:irn', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getEwbByIrn({
+      userId: req.user.id,
+      userGstin: req.query.user_gstin,
+      irn: req.params.irn,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data?.results || data, 'e-Way Bill details fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch EWB by IRN', 500);
+  }
+});
+router.post('/ewb/:ewayBillNo/update-part-b', ewayBillIrnController.updateEwayBillPartB);
+router.post('/ewb/:ewayBillNo/cancel', ewayBillIrnController.cancelEwayBill);
+
+// Phase 7: Standalone e-Way Bill, Extended EWB Operations, Utility & Bulk EWB APIs
+router.post('/ewb/generate-standalone', ewayBillExtendedController.generateStandaloneEwb);
+router.post('/ewb/:ewayBillNo/extend', ewayBillExtendedController.extendEwbValidity);
+router.post('/ewb/:ewayBillNo/update-transporter', ewayBillExtendedController.updateTransporterId);
+router.post('/ewb/reject', ewayBillExtendedController.rejectEwayBill);
+router.get('/ewb/query', ewayBillExtendedController.queryEwayBillData);
+
+router.post('/ewb/consolidated/generate', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.generateConsolidatedEwb(req.body, { userId: req.user.id, environment: req.body?.environment });
+    return sendSuccess(res, data?.results || data, 'Consolidated e-Way Bill generated');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to generate consolidated EWB', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.post('/ewb/consolidated/regenerate', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.regenerateConsolidatedEwb(req.body, { userId: req.user.id, environment: req.body?.environment });
+    return sendSuccess(res, data?.results || data, 'Consolidated e-Way Bill regenerated');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to regenerate consolidated EWB', err.isProductionBlocked ? 403 : 500);
+  }
+});
+
+router.post('/ewb/multi-vehicle/initiate', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.initiateMultiVehicle(req.body, { userId: req.user.id, environment: req.body?.environment });
+    return sendSuccess(res, data?.results || data, 'Multi-vehicle movement initiated');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to initiate multi-vehicle movement', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.post('/ewb/multi-vehicle/add', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.addMultiVehicleDetails(req.body, { userId: req.user.id, environment: req.body?.environment });
+    return sendSuccess(res, data?.results || data, 'Vehicle added to multi-vehicle group');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to add multi-vehicle details', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.post('/ewb/multi-vehicle/change', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.changeMultiVehicleDetails(req.body, { userId: req.user.id, environment: req.body?.environment });
+    return sendSuccess(res, data?.results || data, 'Vehicle changed in multi-vehicle group');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to change multi-vehicle details', err.isProductionBlocked ? 403 : 500);
+  }
+});
+
+router.post('/ewb/bulk', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.generateEwbInBulk({
+      userId: req.user.id,
+      userGstin: req.body?.userGstin,
+      ewayBillList: req.body?.ewayBillList || [],
+      environment: req.body?.environment
+    });
+    return sendSuccess(res, data, 'Bulk e-Way Bill request accepted');
+  } catch (err) {
+    return sendError(res, err.message || 'Bulk EWB failed', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.get('/ewb/bulk/:requestId', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getBulkEwbResponse({
+      userId: req.user.id,
+      userGstin: req.query.userGstin,
+      requestId: req.params.requestId,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data, 'Bulk e-Way Bill response fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch bulk EWB response', 500);
+  }
+});
+router.post('/ewb/bulk-action', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.bulkEwayApiRequest({
+      userId: req.user.id,
+      userGstin: req.body?.userGstin,
+      action: req.body?.action,
+      list: req.body?.list || [],
+      environment: req.body?.environment
+    });
+    return sendSuccess(res, data, 'Bulk e-Way Bill action accepted');
+  } catch (err) {
+    return sendError(res, err.message || 'Bulk EWB action failed', err.isProductionBlocked ? 403 : 500);
+  }
+});
+router.get('/ewb/bulk-action/:requestId', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getBulkEwayApiResponse({
+      userId: req.user.id,
+      userGstin: req.query.userGstin,
+      requestId: req.params.requestId,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data, 'Bulk EWB action response fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch bulk EWB action response', 500);
+  }
+});
+
+// Utility APIs: Sync GSTIN, Distance, Return Status
+router.get('/gstin/sync/:gstin', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.syncGstin({
+      userId: req.user.id,
+      userGstin: req.query.user_gstin || req.params.gstin,
+      gstin: req.params.gstin,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data?.results || data, 'GSTIN synced from common portal');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to sync GSTIN', 500);
+  }
+});
+router.get('/distance', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getDistance({
+      userId: req.user.id,
+      fromPincode: req.query.fromPincode,
+      toPincode: req.query.toPincode,
+      environment: req.query.environment
+    });
+    return sendSuccess(res, data?.results || data, 'PIN-to-PIN distance fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch distance', 500);
+  }
+});
+router.post('/return-status', async (req, res) => {
+  try {
+    const data = await mastersIndiaService.getReturnStatus({
+      userId: req.user.id,
+      userGstin: req.body?.user_gstin,
+      gstinList: req.body?.gstin_list || [],
+      environment: req.body?.environment
+    });
+    return sendSuccess(res, data?.results || data, 'Return filing status fetched');
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to fetch return status', 500);
+  }
+});
+
+// Phase 2: Pre-Flight e-Invoice Validation
+router.post('/validate-einvoice', async (req, res) => {
+  try {
+    const doc = req.body || {};
+    let turnoverBand = doc.turnover_band || 'unknown';
+    if (turnoverBand === 'unknown' && doc.seller_gstin) {
+      const setting = await db
+        .prepare('SELECT turnover_band FROM gst_einvoice_settings WHERE user_id = ? AND gstin = ? LIMIT 1')
+        .get(req.user.id, String(doc.seller_gstin).trim().toUpperCase());
+      if (setting?.turnover_band) turnoverBand = setting.turnover_band;
+    }
+    const result = validateEinvoiceDocument(doc, { turnover_band: turnoverBand });
+    if (!result.valid) {
+      return res.status(400).json({ success: false, data: result, error: { code: 'VALIDATION_ERROR', message: result.errors[0].message } });
+    }
+    return sendSuccess(res, result, 'Invoice passed e-Invoice pre-flight validation');
+  } catch (err) {
+    return sendError(res, err.message || 'Validation failed', 500);
+  }
+});
+
 module.exports = router;

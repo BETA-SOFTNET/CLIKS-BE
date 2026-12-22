@@ -224,8 +224,12 @@ const productController = {
                 whereParams.push(String(warehouse_id), `WH-0${warehouse_id}`, `%${warehouse_id}%`);
             }
             if (category) {
-                whereClause += ` AND p.category = ?`;
-                whereParams.push(category);
+                whereClause += ` AND (
+                    LOWER(TRIM(COALESCE(p.category, ''))) = LOWER(TRIM(?))
+                    OR p.group_id IN (SELECT id FROM product_categories WHERE user_id = ? AND LOWER(TRIM(category_name)) = LOWER(TRIM(?)))
+                    OR p.subgroup_id IN (SELECT id FROM product_categories WHERE user_id = ? AND LOWER(TRIM(category_name)) = LOWER(TRIM(?)))
+                )`;
+                whereParams.push(category, req.user.id, category, req.user.id, category);
             }
             if (item_role) {
                 whereClause += ` AND p.item_role = ?`;
@@ -269,12 +273,19 @@ const productController = {
                 query = `
                     SELECT 
                         p.*,
+                        CASE
+                            WHEN pc_grp.id IS NOT NULL AND (p.category IS NULL OR TRIM(p.category) = '' OR LOWER(TRIM(p.category)) IN ('general', 'uncategorized', 'none', 'no category', '-'))
+                            THEN CASE WHEN pc_sub.id IS NOT NULL THEN pc_grp.category_name || ' > ' || pc_sub.category_name ELSE pc_grp.category_name END
+                            ELSE COALESCE(NULLIF(TRIM(p.category), ''), 'General')
+                        END as category,
                         COALESCE(bs.quantity, p.quantity, 0) as quantity,
                         COALESCE(bs.low_stock_threshold, p.low_stock_threshold, 5) as low_stock_threshold,
                         COALESCE(bs.quantity, p.quantity, 0) as branch_stock,
                         b.name as branch_name,
                         bs.branch_id
                     FROM business_products p
+                    LEFT JOIN product_categories pc_grp ON pc_grp.id = p.group_id AND pc_grp.user_id = p.user_id
+                    LEFT JOIN product_categories pc_sub ON pc_sub.id = p.subgroup_id AND pc_sub.user_id = p.user_id
                     LEFT JOIN branch_stock bs ON bs.product_id = p.id AND bs.branch_id = ?
                     LEFT JOIN branches b ON b.id = ?
                     ${whereClause}
@@ -289,8 +300,16 @@ const productController = {
                 countParams.push(branchId, ...whereParams);
             } else {
                 query = `
-                    SELECT p.*
-                    FROM business_products p 
+                    SELECT
+                        p.*,
+                        CASE
+                            WHEN pc_grp.id IS NOT NULL AND (p.category IS NULL OR TRIM(p.category) = '' OR LOWER(TRIM(p.category)) IN ('general', 'uncategorized', 'none', 'no category', '-'))
+                            THEN CASE WHEN pc_sub.id IS NOT NULL THEN pc_grp.category_name || ' > ' || pc_sub.category_name ELSE pc_grp.category_name END
+                            ELSE COALESCE(NULLIF(TRIM(p.category), ''), 'General')
+                        END as category
+                    FROM business_products p
+                    LEFT JOIN product_categories pc_grp ON pc_grp.id = p.group_id AND pc_grp.user_id = p.user_id
+                    LEFT JOIN product_categories pc_sub ON pc_sub.id = p.subgroup_id AND pc_sub.user_id = p.user_id
                     ${whereClause}
                 `;
                 params.push(...whereParams);

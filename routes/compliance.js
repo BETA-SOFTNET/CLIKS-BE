@@ -24,6 +24,11 @@ const { requireBusinessAccount } = require('../middleware/auth');
           pdf_url TEXT,
           created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS gstin_fetch_usage (
+          user_id TEXT PRIMARY KEY,
+          fetch_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
       `);
     } else {
       await db.query(`
@@ -40,6 +45,13 @@ const { requireBusinessAccount } = require('../middleware/auth');
           status VARCHAR(50) DEFAULT 'GENERATED',
           pdf_url TEXT,
           created_at TIMESTAMP DEFAULT NOW()
+        );
+      `);
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS gstin_fetch_usage (
+          user_id VARCHAR(64) PRIMARY KEY,
+          fetch_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMP DEFAULT NOW()
         );
       `);
     }
@@ -115,6 +127,41 @@ const GSTIN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const gstRateLimitMap = new Map();
 const GST_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 const MAX_GST_REQUESTS_PER_MIN = 15;
+const MAX_GSTIN_FETCHES_PER_USER = 2;
+
+async function getUserGstinFetchCount(userId) {
+  if (!userId) return 0;
+  try {
+    const row = await db
+      .prepare('SELECT fetch_count FROM gstin_fetch_usage WHERE user_id = ?')
+      .get(String(userId));
+    return Number(row?.fetch_count || 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function incrementUserGstinFetchCount(userId) {
+  if (!userId) return 0;
+  const uid = String(userId);
+  const current = await getUserGstinFetchCount(uid);
+  const next = current + 1;
+  if (db.raw) {
+    db.raw.prepare(
+      `INSERT INTO gstin_fetch_usage (user_id, fetch_count, updated_at)
+       VALUES (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET fetch_count = excluded.fetch_count, updated_at = CURRENT_TIMESTAMP`
+    ).run(uid, next);
+  } else {
+    await db.query(
+      `INSERT INTO gstin_fetch_usage (user_id, fetch_count, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET fetch_count = EXCLUDED.fetch_count, updated_at = NOW()`,
+      [uid, next]
+    );
+  }
+  return next;
+}
 
 function checkGstRateLimit(clientKey) {
   const now = Date.now();
@@ -144,10 +191,33 @@ router.get('/verify-gstin/:gstin', async (req, res) => {
     const env = mastersIndiaService.resolveEnvironment(req.query.environment);
     const cacheKey = `${env}:${cleanGstin}`;
 
+    // Enforce per-user 2-fetch maximum (3rd attempt not allowed)
+    const userId = req.user?.id;
+    if (userId) {
+      const currentFetchCount = await getUserGstinFetchCount(userId);
+      if (currentFetchCount >= MAX_GSTIN_FETCHES_PER_USER) {
+        return sendError(
+          res,
+          `GSTIN fetch limit reached (${MAX_GSTIN_FETCHES_PER_USER}/${MAX_GSTIN_FETCHES_PER_USER} used). A user can fetch GST details a maximum of ${MAX_GSTIN_FETCHES_PER_USER} times.`,
+          429
+        );
+      }
+    }
+
     // 1. Check in-memory cache first (prevents redundant API costs/calls)
     const cached = gstinCache.get(cacheKey);
     if (cached && (Date.now() - cached.timestamp < GSTIN_CACHE_TTL_MS)) {
-      return sendSuccess(res, cached.data, 'GSTIN verified successfully (cached)');
+      const updatedCount = await incrementUserGstinFetchCount(userId);
+      return sendSuccess(
+        res,
+        {
+          ...cached.data,
+          fetchCount: updatedCount,
+          fetchLimit: MAX_GSTIN_FETCHES_PER_USER,
+          remainingFetches: Math.max(0, MAX_GSTIN_FETCHES_PER_USER - updatedCount)
+        },
+        'GSTIN verified successfully (cached)'
+      );
     }
 
     // 2. Enforce API rate limiting
@@ -198,7 +268,17 @@ router.get('/verify-gstin/:gstin', async (req, res) => {
       data: result
     });
 
-    return sendSuccess(res, result, 'GSTIN verified successfully');
+    const updatedCount = await incrementUserGstinFetchCount(userId);
+    return sendSuccess(
+      res,
+      {
+        ...result,
+        fetchCount: updatedCount,
+        fetchLimit: MAX_GSTIN_FETCHES_PER_USER,
+        remainingFetches: Math.max(0, MAX_GSTIN_FETCHES_PER_USER - updatedCount)
+      },
+      'GSTIN verified successfully'
+    );
   } catch (error) {
     console.error('[ComplianceRoute] verify-gstin Error:', error.message);
     return sendError(res, error.message || 'Failed to verify GSTIN with Masters India API', 500);

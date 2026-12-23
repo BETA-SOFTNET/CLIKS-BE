@@ -157,6 +157,14 @@ async function getEinvoiceSettings(req, res) {
         }));
     } catch (_) {}
 
+    let gstinFetchCount = 0;
+    try {
+      const usageRow = await db
+        .prepare('SELECT fetch_count FROM gstin_fetch_usage WHERE user_id = ?')
+        .get(String(req.user.id));
+      gstinFetchCount = Number(usageRow?.fetch_count || 0);
+    } catch (_) {}
+
     return sendSuccess(
       res,
       {
@@ -164,7 +172,9 @@ async function getEinvoiceSettings(req, res) {
         settings: (rows || []).map(sanitizeSettingRow),
         prefill: userProfile,
         branch_gstins: branchGstins,
-        exempt_classes: EXEMPT_TAXPAYER_CLASSES
+        exempt_classes: EXEMPT_TAXPAYER_CLASSES,
+        gstin_fetch_count: gstinFetchCount,
+        gstin_fetch_limit: 2
       },
       'Compliance settings fetched'
     );

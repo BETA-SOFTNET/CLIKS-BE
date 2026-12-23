@@ -41,8 +41,12 @@ class MastersIndiaService {
   }
 
   resolveEnvironment(envOverride) {
-    const raw = (envOverride || process.env.MASTERS_INDIA_ENV || 'sandbox').toLowerCase().trim();
-    return raw === 'production' ? 'production' : 'sandbox';
+    const raw = (
+      envOverride ||
+      process.env.MASTERS_INDIA_ENV ||
+      (process.env.NODE_ENV === 'production' ? 'production' : 'sandbox')
+    ).toLowerCase().trim();
+    return (raw === 'production' || raw === 'prod' || raw === 'live') ? 'production' : 'sandbox';
   }
 
   getBaseUrl(environment) {

@@ -19,11 +19,69 @@ const ensureProductQueryColumns = async () => {
         'ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL',
         "ALTER TABLE business_products ADD COLUMN attributes TEXT DEFAULT '[]'",
         "ALTER TABLE product_categories ADD COLUMN attribute_templates TEXT DEFAULT '[]'",
-        'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5'
+        'ALTER TABLE branch_stock ADD COLUMN low_stock_threshold REAL DEFAULT 5',
+        'ALTER TABLE business_products ADD COLUMN split_parent_id INTEGER DEFAULT NULL',
+        'ALTER TABLE business_products ADD COLUMN split_expected_yield REAL DEFAULT NULL',
+        'ALTER TABLE business_products ADD COLUMN is_split_output INTEGER DEFAULT 0'
     ];
     for (const sql of alters) {
         try { await db.prepare(sql).run(); } catch (_) {}
     }
+    try {
+        if (db.raw) {
+            db.raw.exec(`
+                CREATE TABLE IF NOT EXISTS product_splits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    branch_id INTEGER DEFAULT NULL,
+                    location TEXT DEFAULT 'Main Store',
+                    parent_product_id INTEGER NOT NULL,
+                    parent_product_name TEXT NOT NULL,
+                    consumed_qty REAL NOT NULL,
+                    parent_unit_cost REAL DEFAULT 0,
+                    total_input_cost REAL DEFAULT 0,
+                    wastage_qty REAL DEFAULT 0,
+                    notes TEXT DEFAULT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS product_split_outputs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    split_id INTEGER NOT NULL,
+                    output_product_id INTEGER NOT NULL,
+                    output_product_name TEXT NOT NULL,
+                    produced_qty REAL NOT NULL,
+                    allocated_unit_cost REAL DEFAULT 0,
+                    allocated_total_cost REAL DEFAULT 0
+                );
+            `);
+        } else {
+            await db.query(`
+                CREATE TABLE IF NOT EXISTS product_splits (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    branch_id INTEGER DEFAULT NULL,
+                    location VARCHAR(120) DEFAULT 'Main Store',
+                    parent_product_id INTEGER NOT NULL,
+                    parent_product_name VARCHAR(255) NOT NULL,
+                    consumed_qty NUMERIC NOT NULL,
+                    parent_unit_cost NUMERIC DEFAULT 0,
+                    total_input_cost NUMERIC DEFAULT 0,
+                    wastage_qty NUMERIC DEFAULT 0,
+                    notes TEXT DEFAULT NULL,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS product_split_outputs (
+                    id SERIAL PRIMARY KEY,
+                    split_id INTEGER NOT NULL,
+                    output_product_id INTEGER NOT NULL,
+                    output_product_name VARCHAR(255) NOT NULL,
+                    produced_qty NUMERIC NOT NULL,
+                    allocated_unit_cost NUMERIC DEFAULT 0,
+                    allocated_total_cost NUMERIC DEFAULT 0
+                );
+            `);
+        }
+    } catch (_) {}
     const indexes = [
         'CREATE INDEX IF NOT EXISTS idx_bp_user_id ON business_products (user_id, id DESC)',
         'CREATE INDEX IF NOT EXISTS idx_bp_user_name ON business_products (user_id, name)',
@@ -167,6 +225,17 @@ const productController = {
                 }
                 try { await db.prepare('UPDATE inventory SET barcode = ? WHERE (barcode IS NULL OR barcode = "") AND (sku = ? OR LOWER(name) = LOWER(?))').run(assignedBarcode, sku || '', name || ''); } catch (_) {}
                 try { await db.prepare('UPDATE stock SET barcode = ? WHERE (barcode IS NULL OR barcode = "") AND (sku = ? OR LOWER(name) = LOWER(?))').run(assignedBarcode, sku || '', name || ''); } catch (_) {}
+                if (req.body.split_parent_id !== undefined || req.body.is_split_output !== undefined || req.body.split_expected_yield !== undefined) {
+                    const splitParentId = req.body.split_parent_id ? parseInt(req.body.split_parent_id, 10) : null;
+                    const splitExpYield = req.body.split_expected_yield !== undefined && req.body.split_expected_yield !== '' && req.body.split_expected_yield !== null
+                        ? parseFloat(req.body.split_expected_yield)
+                        : null;
+                    const isSplitOut = (req.body.is_split_output || splitParentId) ? 1 : 0;
+                    try {
+                        await db.prepare('UPDATE business_products SET split_parent_id = ?, split_expected_yield = ?, is_split_output = ? WHERE id = ?')
+                            .run(splitParentId, splitExpYield, isSplitOut, result.lastInsertRowid);
+                    } catch (_) {}
+                }
             }
 
             const created = await db.prepare('SELECT * FROM business_products WHERE id = ?').get(result.lastInsertRowid);
@@ -599,6 +668,17 @@ const productController = {
                         selling_price || 0, purchase_price || 0, resolvedTax, barcode || null,
                         resolvedHsn, resolvedWarehouseId, new Date().toISOString(), targetId, req.user.id
                     );
+                }
+                if (body.split_parent_id !== undefined || body.is_split_output !== undefined || body.split_expected_yield !== undefined) {
+                    const splitParentId = body.split_parent_id ? parseInt(body.split_parent_id, 10) : null;
+                    const splitExpYield = body.split_expected_yield !== undefined && body.split_expected_yield !== '' && body.split_expected_yield !== null
+                        ? parseFloat(body.split_expected_yield)
+                        : null;
+                    const isSplitOut = (body.is_split_output || splitParentId) ? 1 : 0;
+                    try {
+                        await db.prepare('UPDATE business_products SET split_parent_id = ?, split_expected_yield = ?, is_split_output = ? WHERE id = ? AND user_id = ?')
+                            .run(splitParentId, splitExpYield, isSplitOut, targetId, req.user.id);
+                    } catch (_) {}
                 }
             }
 
@@ -1778,6 +1858,217 @@ const productController = {
 
     getTimeline: async (req, res) => {
         return sendSuccess(res, [], 'Timeline loaded successfully');
+    },
+
+    // 26. Split Bulk/Raw Product Stock into Child Finished Products
+    splitProductStock: async (req, res) => {
+        try {
+            await ensureProductQueryColumns();
+            const userId = req.user.id;
+            const branchId = getEffectiveBranchId(req);
+            const {
+                parent_product_id,
+                consumed_qty,
+                location = 'Main Store',
+                wastage_qty = 0,
+                notes = '',
+                outputs = []
+            } = req.body || {};
+
+            const parentId = parseInt(parent_product_id, 10);
+            const consumeNum = parseFloat(consumed_qty);
+            const wasteNum = Math.max(0, parseFloat(wastage_qty) || 0);
+
+            if (!parentId || !(consumeNum > 0)) {
+                return sendError(res, 'Valid parent product and consumed quantity (> 0) are required.', 400);
+            }
+            if (!Array.isArray(outputs) || outputs.length === 0) {
+                return sendError(res, 'At least one output product is required.', 400);
+            }
+
+            const validOutputs = [];
+            for (const out of outputs) {
+                const outId = parseInt(out?.product_id, 10);
+                const outQty = parseFloat(out?.produced_qty);
+                if (!outId || !(outQty > 0)) {
+                    return sendError(res, 'Each output row must have a valid product and produced quantity > 0.', 400);
+                }
+                if (outId === parentId) {
+                    return sendError(res, 'Source bulk product cannot be split into itself.', 400);
+                }
+                validOutputs.push({ product_id: outId, produced_qty: outQty });
+            }
+
+            const parent = await db
+                .prepare('SELECT * FROM business_products WHERE id = ? AND user_id = ?')
+                .get(parentId, userId);
+            if (!parent) {
+                return sendError(res, 'Source product not found.', 404);
+            }
+
+            const currentParentQty = parseFloat(parent.quantity) || 0;
+            const isUnlimitedParent = currentParentQty >= 999000;
+            if (!isUnlimitedParent && currentParentQty < consumeNum) {
+                return sendError(
+                    res,
+                    `Insufficient stock for "${parent.name}". Available: ${currentParentQty}, Required: ${consumeNum}.`,
+                    400
+                );
+            }
+
+            // Fetch all output products and verify ownership
+            const outputRows = [];
+            let totalSellingWeight = 0;
+            let totalProducedQty = 0;
+            for (const out of validOutputs) {
+                const child = await db
+                    .prepare('SELECT * FROM business_products WHERE id = ? AND user_id = ?')
+                    .get(out.product_id, userId);
+                if (!child) {
+                    return sendError(res, `Output product #${out.product_id} not found.`, 404);
+                }
+                const sellPrice = parseFloat(child.selling_price) || 0;
+                totalSellingWeight += out.produced_qty * sellPrice;
+                totalProducedQty += out.produced_qty;
+                outputRows.push({ child, produced_qty: out.produced_qty });
+            }
+
+            const parentUnitCost = parseFloat(parent.purchase_price) || 0;
+            const totalInputCost = Math.round(consumeNum * parentUnitCost * 100) / 100;
+            const now = new Date().toISOString();
+
+            // Deduct parent stock (unless unlimited)
+            const nextParentQty = isUnlimitedParent ? currentParentQty : Math.max(0, currentParentQty - consumeNum);
+            const nextParentStatus = nextParentQty <= 0 ? 'Out of Stock' : 'In Stock';
+            await db.prepare('UPDATE business_products SET quantity = ?, stock_status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                .run(nextParentQty, nextParentStatus, now, parentId, userId);
+
+            // Insert split header
+            const splitInsert = await db.prepare(`
+                INSERT INTO product_splits (
+                    user_id, branch_id, location, parent_product_id, parent_product_name,
+                    consumed_qty, parent_unit_cost, total_input_cost, wastage_qty, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+                userId,
+                branchId || null,
+                String(location || 'Main Store'),
+                parentId,
+                parent.name,
+                consumeNum,
+                parentUnitCost,
+                totalInputCost,
+                wasteNum,
+                notes || null,
+                now
+            );
+            const splitId = splitInsert.lastInsertRowid || splitInsert.id;
+
+            const updatedChildren = [];
+            for (const { child, produced_qty } of outputRows) {
+                const share = totalSellingWeight > 0
+                    ? ((produced_qty * (parseFloat(child.selling_price) || 0)) / totalSellingWeight)
+                    : (produced_qty / totalProducedQty);
+                const allocatedTotalCost = Math.round(totalInputCost * share * 100) / 100;
+                const allocatedUnitCost = produced_qty > 0 ? Math.round((allocatedTotalCost / produced_qty) * 100) / 100 : 0;
+
+                const oldChildQty = parseFloat(child.quantity) || 0;
+                const isUnlimitedChild = oldChildQty >= 999000;
+                const nextChildQty = isUnlimitedChild ? oldChildQty : (oldChildQty + produced_qty);
+
+                // Weighted average purchase_price update when parent cost > 0
+                let nextChildCost = parseFloat(child.purchase_price) || 0;
+                if (allocatedUnitCost > 0) {
+                    if (oldChildQty > 0 && nextChildCost > 0 && !isUnlimitedChild) {
+                        nextChildCost = Math.round((((oldChildQty * nextChildCost) + allocatedTotalCost) / nextChildQty) * 100) / 100;
+                    } else {
+                        nextChildCost = allocatedUnitCost;
+                    }
+                }
+
+                await db.prepare(`
+                    UPDATE business_products
+                    SET quantity = ?, stock_status = 'In Stock', purchase_price = ?, is_split_output = 1, updated_at = ?
+                    WHERE id = ? AND user_id = ?
+                `).run(nextChildQty, nextChildCost, now, child.id, userId);
+
+                await db.prepare(`
+                    INSERT INTO product_split_outputs (
+                        split_id, output_product_id, output_product_name,
+                        produced_qty, allocated_unit_cost, allocated_total_cost
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                `).run(splitId, child.id, child.name, produced_qty, allocatedUnitCost, allocatedTotalCost);
+
+                updatedChildren.push({
+                    output_product_id: child.id,
+                    output_product_name: child.name,
+                    produced_qty,
+                    allocated_unit_cost: allocatedUnitCost,
+                    allocated_total_cost: allocatedTotalCost,
+                    new_quantity: nextChildQty
+                });
+            }
+
+            return sendSuccess(
+                res,
+                {
+                    id: splitId,
+                    parent_product_id: parentId,
+                    parent_product_name: parent.name,
+                    consumed_qty: consumeNum,
+                    parent_new_quantity: nextParentQty,
+                    wastage_qty: wasteNum,
+                    total_input_cost: totalInputCost,
+                    location: String(location || 'Main Store'),
+                    outputs: updatedChildren,
+                    created_at: now
+                },
+                'Product stock split completed successfully',
+                201
+            );
+        } catch (error) {
+            console.error('[Product Controller] Error splitting product stock:', error);
+            return sendError(res, error.message || 'Failed to split product stock', 500);
+        }
+    },
+
+    // 27. Get Split History
+    getProductSplits: async (req, res) => {
+        try {
+            await ensureProductQueryColumns();
+            const rows = await db.prepare(`
+                SELECT * FROM product_splits
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 100
+            `).all(req.user.id);
+
+            for (const row of rows) {
+                const outs = await db.prepare('SELECT * FROM product_split_outputs WHERE split_id = ? ORDER BY id ASC').all(row.id);
+                row.outputs = outs || [];
+            }
+
+            return sendSuccess(res, rows, 'Product split history loaded successfully');
+        } catch (error) {
+            console.error('[Product Controller] Error fetching split history:', error);
+            return sendError(res, 'Failed to load split history', 500);
+        }
+    },
+
+    // 28. Get Split Children Linked to a Bulk Parent
+    getSplitChildren: async (req, res) => {
+        try {
+            await ensureProductQueryColumns();
+            const children = await db.prepare(`
+                SELECT id, name, sku, unit, quantity, purchase_price, selling_price, split_parent_id, split_expected_yield
+                FROM business_products
+                WHERE user_id = ? AND split_parent_id = ?
+                ORDER BY name ASC
+            `).all(req.user.id, req.params.id);
+            return sendSuccess(res, children || [], 'Split children loaded successfully');
+        } catch (error) {
+            return sendError(res, 'Failed to load split children', 500);
+        }
     }
 };
 

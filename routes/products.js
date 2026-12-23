@@ -73,7 +73,10 @@ router.get('/import-jobs/:jobId', (req, res) => {
 router.get('/export',                productController.exportProducts);
 router.get('/dashboard-summary',     productController.getDashboardSummary);
 
-// Base CRUD
+// Base CRUD & Split Stock
+router.post('/split',                productController.splitProductStock);
+router.get('/splits',                productController.getProductSplits);
+router.get('/:id/split-children',    productController.getSplitChildren);
 router.post('/backfill-barcodes',     productController.backfillBarcodes);
 router.post('/',                     productController.createProduct);
 router.get('/',                      productController.getProducts);

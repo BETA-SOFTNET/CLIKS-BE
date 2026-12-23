@@ -88,6 +88,42 @@ const initTables = async () => {
 };
 initTables();
 
+const WAREHOUSE_ENABLED_TIERS = new Set([
+    'standard plan',
+    'standard',
+    'growth plan',
+    'growth',
+    'elite suite',
+    'elite plan',
+    'elite',
+    'trial plan',
+    'trial'
+]);
+
+async function hasWarehouseSubscription(userId) {
+    try {
+        const userRow = await db
+            .prepare('SELECT tier, active_subscriptions FROM users WHERE id = ?')
+            .get(userId);
+        if (!userRow) return false;
+        const tierLower = String(userRow.tier || '').trim().toLowerCase();
+        if (WAREHOUSE_ENABLED_TIERS.has(tierLower)) return true;
+
+        if (userRow.active_subscriptions) {
+            const subs = typeof userRow.active_subscriptions === 'string'
+                ? JSON.parse(userRow.active_subscriptions)
+                : userRow.active_subscriptions;
+            const bizPlan = String(subs?.business?.plan || '').trim().toLowerCase();
+            if (WAREHOUSE_ENABLED_TIERS.has(bizPlan)) return true;
+            const addons = subs?.business?.addons || subs?.addons || {};
+            if (Number(addons?.warehouses || addons?.extra_branches || 0) > 0) return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
+
 const warehouseController = {
     // POST /warehouses
     createWarehouse: async (req, res) => {
@@ -97,6 +133,18 @@ const warehouseController = {
         } = req.body;
         if (!name) return sendError(res, 'Warehouse Name is required', 400);
         try {
+            const allowed = await hasWarehouseSubscription(req.user.id);
+            if (!allowed) {
+                return sendError(res, 'Warehouse access requires a Warehouse-enabled subscription (Standard, Growth, or Elite). By default, only Main Store is available.', 403);
+            }
+
+            const existingCount = await db
+                .prepare('SELECT COUNT(*) as cnt FROM warehouses WHERE user_id = ?')
+                .get(req.user.id);
+            if (Number(existingCount?.cnt || 0) >= 1) {
+                return sendError(res, 'Each user account is limited to 1 warehouse.', 400);
+            }
+
             const now = new Date().toISOString();
             const cap = parseInt(total_capacity, 10) > 0 ? parseInt(total_capacity, 10) : 10000;
             const result = await db.prepare(
@@ -111,7 +159,7 @@ const warehouseController = {
             );
 
             const inserted = await db.prepare('SELECT * FROM warehouses WHERE id = ?').get(result.lastInsertRowid);
-            return sendSuccess(res, inserted, 'Warehouse registered successfully', 201);
+            return sendSuccess(res, inserted, 'Warehouse created successfully', 201);
         } catch (error) {
             console.error('[Warehouse Controller] Error creating warehouse:', error);
             return sendError(res, 'Failed to create warehouse', 500);
@@ -123,20 +171,79 @@ const warehouseController = {
         try {
             const { search, status, city } = req.query;
             const userId = req.user.id;
+            const hasWhSub = await hasWarehouseSubscription(userId);
 
-            // Auto-provision default 'GENERAL' warehouse if user has no warehouses
+            // Compute Main Store stock stats (default location available to all users)
+            let mainStoreStats = { total_items: 0, total_quantity: 0, total_value: 0 };
+            try {
+                const prodMain = await db.prepare(`
+                    SELECT
+                        COUNT(*) as total_items,
+                        COALESCE(SUM(quantity), 0) as total_quantity,
+                        COALESCE(SUM(quantity * purchase_price), 0) as total_value
+                    FROM business_products
+                    WHERE user_id = ?
+                      AND (
+                        warehouse_id IS NULL
+                        OR TRIM(warehouse_id) = ''
+                        OR LOWER(TRIM(warehouse_id)) IN ('main store', 'main godown', 'main-store', 'general')
+                      )
+                `).get(userId);
+                const stockMain = await db.prepare(`
+                    SELECT
+                        COUNT(*) as st_count,
+                        COALESCE(SUM(quantity), 0) as st_qty,
+                        COALESCE(SUM(quantity * unit_price), 0) as st_value
+                    FROM stock
+                    WHERE user_id = ?
+                      AND (
+                        (location IS NULL OR TRIM(location) = '' OR LOWER(TRIM(location)) IN ('main store', 'main godown', 'main-store', 'general'))
+                        AND (warehouse IS NULL OR TRIM(warehouse) = '' OR LOWER(TRIM(warehouse)) IN ('main store', 'main godown', 'main-store', 'general'))
+                      )
+                `).get(userId);
+                mainStoreStats = {
+                    total_items: (prodMain?.total_items || 0) + (stockMain?.st_count || 0),
+                    total_quantity: (prodMain?.total_quantity || 0) + (stockMain?.st_qty || 0),
+                    total_value: (prodMain?.total_value || 0) + (stockMain?.st_value || 0)
+                };
+            } catch (_) {}
+
+            const mainStore = {
+                id: 'main-store',
+                user_id: userId,
+                name: 'Main Store',
+                location: 'Primary Retail Store',
+                code: 'MAIN-STORE',
+                type: 'store',
+                status: 'active',
+                is_main_store: true,
+                is_primary: true,
+                total_items: mainStoreStats.total_items,
+                item_count: mainStoreStats.total_items,
+                total_quantity: mainStoreStats.total_quantity,
+                total_value: mainStoreStats.total_value,
+                inventory_value: mainStoreStats.total_value,
+                total_capacity: 10000,
+                capacity_utilization: `${Math.min(100, Math.round((mainStoreStats.total_quantity / 10000) * 100))}%`
+            };
+
+            if (!hasWhSub) {
+                return sendSuccess(res, [mainStore], 'Main Store fetched successfully');
+            }
+
+            // Subscription includes Warehouse: ensure at most 1 warehouse exists for this user_id
             const userWhCount = await db.prepare('SELECT COUNT(*) as cnt FROM warehouses WHERE user_id = ?').get(userId);
-            if (!userWhCount || userWhCount.cnt === 0) {
+            if (!userWhCount || Number(userWhCount.cnt) === 0) {
                 const now = new Date().toISOString();
                 try {
                     await db.prepare(`
                         INSERT INTO warehouses (
                             user_id, name, location, code, type, status, address, city, state, pincode, 
                             contact_person, phone_number, email, capacity_utilization, created_at
-                        ) VALUES (?, 'GENERAL', 'Main Storage Facility', 'WH-GEN-01', 'godown', 'active', 'Central Storage', 'Main City', 'State', '000000', 'Branch Manager', '', '', '0%', ?)
+                        ) VALUES (?, 'Warehouse', 'Secondary Storage Facility', 'WH-01', 'godown', 'active', 'Warehouse Storage', 'Main City', 'State', '000000', 'Warehouse Manager', '', '', '0%', ?)
                     `).run(userId, now);
                 } catch (createErr) {
-                    console.error('[Warehouse Controller] Auto-provision GENERAL error:', createErr);
+                    console.error('[Warehouse Controller] Auto-provision Warehouse error:', createErr);
                 }
             }
 
@@ -156,7 +263,7 @@ const warehouseController = {
                 params.push(city);
             }
 
-            query += ' ORDER BY id ASC';
+            query += ' ORDER BY id ASC LIMIT 1';
 
             const rows = await db.prepare(query).all(...params);
             for (const wh of rows) {
@@ -215,7 +322,7 @@ const warehouseController = {
                     wh.capacity_utilization = `${Math.min(100, Math.round((wh.total_quantity / cap) * 100))}%`;
                 } catch(e) {}
             }
-            return sendSuccess(res, rows, 'Warehouses fetched successfully');
+            return sendSuccess(res, [mainStore, ...rows], 'Warehouses fetched successfully');
         } catch (error) {
             console.error('[Warehouse Controller] Error listing warehouses:', error);
             return sendError(res, 'Failed to fetch warehouses', 500);
@@ -332,6 +439,9 @@ const warehouseController = {
     // DELETE /warehouses/:id
     deleteWarehouse: async (req, res) => {
         try {
+            if (String(req.params.id) === 'main-store') {
+                return sendError(res, 'Main Store is a default location and cannot be deleted.', 400);
+            }
             const result = await db.prepare('DELETE FROM warehouses WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
             if (result.changes === 0) return sendError(res, 'Warehouse not found', 404);
             return sendSuccess(res, null, 'Warehouse deleted successfully');

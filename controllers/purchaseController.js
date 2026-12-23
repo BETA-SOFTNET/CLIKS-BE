@@ -257,7 +257,7 @@ const purchaseController = {
                     userId: req.user.id,
                     branchId: req.user.branch_id || req.body.branch_id || null,
                     docType: 'PURCHASE',
-                    prefix: userSettings.prefixPurchase || (doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : 'PO-')),
+                    prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (userSettings.prefixPurchase || 'PO-')),
                     padding: 6
                 });
             } else {
@@ -277,7 +277,7 @@ const purchaseController = {
                         userId: req.user.id,
                         branchId: req.user.branch_id || req.body.branch_id || null,
                         docType: 'PURCHASE',
-                        prefix: userSettings.prefixPurchase || (doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : 'PO-')),
+                        prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (userSettings.prefixPurchase || 'PO-')),
                         padding: 6
                     });
                 }

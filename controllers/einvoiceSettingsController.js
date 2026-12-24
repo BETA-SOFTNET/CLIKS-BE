@@ -116,15 +116,105 @@ function sanitizeSettingRow(row) {
   };
 }
 
+async function ensureEinvoiceSettingsTable() {
+  try {
+    if (db.raw) {
+      db.raw.exec(`
+        CREATE TABLE IF NOT EXISTS gst_einvoice_settings (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          gstin TEXT NOT NULL,
+          pan TEXT NOT NULL,
+          environment TEXT NOT NULL DEFAULT 'sandbox',
+          einvoice_enabled INTEGER NOT NULL DEFAULT 0,
+          ewaybill_enabled INTEGER NOT NULL DEFAULT 0,
+          legal_name TEXT NOT NULL,
+          trade_name TEXT,
+          address1 TEXT NOT NULL,
+          address2 TEXT,
+          location TEXT,
+          pincode TEXT NOT NULL,
+          state_code TEXT,
+          generate_from_date TEXT,
+          turnover_band TEXT NOT NULL DEFAULT 'unknown',
+          taxpayer_type TEXT NOT NULL DEFAULT 'REG',
+          is_exempt_entity INTEGER NOT NULL DEFAULT 0,
+          exempt_reason TEXT,
+          gstin_ownership_verified INTEGER NOT NULL DEFAULT 0,
+          gstin_ownership_method TEXT,
+          einvoice_api_username_enc TEXT,
+          einvoice_api_password_enc TEXT,
+          ewaybill_api_username_enc TEXT,
+          ewaybill_api_password_enc TEXT,
+          encryption_key_version INTEGER NOT NULL DEFAULT 1,
+          connection_status TEXT NOT NULL DEFAULT 'NOT_CONNECTED',
+          last_verified_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(user_id, gstin, environment)
+        );
+      `);
+    } else if (db.query) {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS gst_einvoice_settings (
+          id SERIAL PRIMARY KEY,
+          user_id INTEGER NOT NULL,
+          gstin VARCHAR(15) NOT NULL,
+          pan VARCHAR(10) NOT NULL,
+          environment VARCHAR(20) NOT NULL DEFAULT 'sandbox',
+          einvoice_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+          ewaybill_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+          legal_name VARCHAR(255) NOT NULL,
+          trade_name VARCHAR(255),
+          address1 VARCHAR(255) NOT NULL,
+          address2 VARCHAR(255),
+          location VARCHAR(100),
+          pincode VARCHAR(6) NOT NULL,
+          state_code VARCHAR(2),
+          generate_from_date DATE,
+          turnover_band VARCHAR(32) NOT NULL DEFAULT 'unknown',
+          taxpayer_type VARCHAR(32) NOT NULL DEFAULT 'REG',
+          is_exempt_entity BOOLEAN NOT NULL DEFAULT FALSE,
+          exempt_reason VARCHAR(120),
+          gstin_ownership_verified BOOLEAN NOT NULL DEFAULT FALSE,
+          gstin_ownership_method VARCHAR(64),
+          einvoice_api_username_enc TEXT,
+          einvoice_api_password_enc TEXT,
+          ewaybill_api_username_enc TEXT,
+          ewaybill_api_password_enc TEXT,
+          encryption_key_version INTEGER NOT NULL DEFAULT 1,
+          connection_status VARCHAR(32) NOT NULL DEFAULT 'NOT_CONNECTED',
+          last_verified_at TIMESTAMP,
+          last_error TEXT,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT uq_gst_einvoice_settings_user_gstin_env UNIQUE (user_id, gstin, environment)
+        );
+      `);
+    }
+  } catch (e) {
+    console.warn('[EinvoiceSettings] ensureEinvoiceSettingsTable note:', e.message);
+  }
+}
+
 /**
  * GET /api/v1/compliance/settings
  */
 async function getEinvoiceSettings(req, res) {
   try {
+    await ensureEinvoiceSettingsTable();
     const env = mastersIndiaService.resolveEnvironment(req.query.environment);
-    const rows = await db
-      .prepare('SELECT * FROM gst_einvoice_settings WHERE user_id = ? AND environment = ? ORDER BY id ASC')
-      .all(req.user.id, env);
+    let rows = [];
+    try {
+      rows = await db
+        .prepare('SELECT * FROM gst_einvoice_settings WHERE user_id = ? AND environment = ? ORDER BY id ASC')
+        .all(req.user.id, env);
+    } catch (orderErr) {
+      rows = await db
+        .prepare('SELECT * FROM gst_einvoice_settings WHERE user_id = ? AND environment = ?')
+        .all(req.user.id, env);
+    }
 
     let userProfile = {};
     try {

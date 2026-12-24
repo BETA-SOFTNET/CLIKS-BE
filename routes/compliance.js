@@ -156,7 +156,8 @@ async function incrementUserGstinFetchCount(userId) {
     await db.query(
       `INSERT INTO gstin_fetch_usage (user_id, fetch_count, updated_at)
        VALUES ($1, $2, NOW())
-       ON CONFLICT (user_id) DO UPDATE SET fetch_count = EXCLUDED.fetch_count, updated_at = NOW()`,
+       ON CONFLICT (user_id) DO UPDATE SET fetch_count = EXCLUDED.fetch_count, updated_at = NOW()
+       RETURNING user_id`,
       [uid, next]
     );
   }

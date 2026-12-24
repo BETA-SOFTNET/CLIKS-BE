@@ -617,7 +617,7 @@ const b2bConnectionService = {
                 advance_amount, shipping_charge, subtotal, total_discount, total_tax,
                 grand_total, pending_amount, source_purchase_id, source_purchase_number,
                 source_buyer_id, order_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B2B_INCOMING', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B2B_INCOMING', ?, ?)
         `).run(
             supplierUser.id,
             buyerUser ? buyerUser.id : null,

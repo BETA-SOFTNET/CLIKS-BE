@@ -3,16 +3,16 @@ const { sendSuccess, sendError } = require('../utils/response');
 const { processCustomerInvoiceIntegration } = require('../utils/customerIntegration');
 const { getNextSequence } = require('../utils/sequenceGenerator');
 
-// Ensure required columns exist
+// Ensure required columns exist (SQLite + PostgreSQL safe)
 const ensureOrderColumns = async () => {
-    try {
-        const rawDb = db.raw || db;
-        try { await rawDb.exec('ALTER TABLE business_orders ADD COLUMN source_purchase_id INTEGER'); } catch (e) {}
-        try { await rawDb.exec('ALTER TABLE business_orders ADD COLUMN source_purchase_number TEXT'); } catch (e) {}
-        try { await rawDb.exec('ALTER TABLE business_orders ADD COLUMN source_buyer_id INTEGER'); } catch (e) {}
-        try { await rawDb.exec("ALTER TABLE business_orders ADD COLUMN order_type TEXT DEFAULT 'INTERNAL'"); } catch (e) {}
-    } catch (err) {
-        console.warn('[Order Controller] Table init note:', err.message);
+    const alters = [
+        'ALTER TABLE business_orders ADD COLUMN source_purchase_id INTEGER',
+        'ALTER TABLE business_orders ADD COLUMN source_purchase_number TEXT',
+        'ALTER TABLE business_orders ADD COLUMN source_buyer_id INTEGER',
+        "ALTER TABLE business_orders ADD COLUMN order_type TEXT DEFAULT 'INTERNAL'"
+    ];
+    for (const sql of alters) {
+        try { await db.prepare(sql).run(); } catch (_) {}
     }
 };
 ensureOrderColumns();
@@ -27,7 +27,7 @@ const syncIncomingCustomerPurchases = async (user) => {
         const bizName = (user.business_name || '').toLowerCase().trim();
         const now = new Date().toISOString();
 
-        // Find customer purchases where this user is targeted as the supplier
+        // Find customer purchases specifically addressed to this user as the supplier
         const incomingPurchases = await db.prepare(`
             SELECT DISTINCT p.*, 
                    u.business_name as buyer_biz_name, 
@@ -40,41 +40,30 @@ const syncIncomingCustomerPurchases = async (user) => {
             WHERE p.user_id != ?
               AND (
                   (rel.supplier_user_id IS NOT NULL AND rel.supplier_user_id = ?)
-                  OR (rel.supplier_email IS NOT NULL AND LOWER(rel.supplier_email) = ?)
-                  OR (LOWER(p.supplier_name) = ? AND ? != '')
-                  OR (LOWER(p.supplier_name) = ? AND ? != '')
-                  OR (LOWER(p.supplier_name) = ? AND ? != '')
-                  OR p.user_id IN (
-                      SELECT requester_user_id FROM b2b_connections 
-                      WHERE (target_user_id = ? OR LOWER(target_email) = ?)
-                  )
-                  OR p.user_id IN (
-                      SELECT target_user_id FROM b2b_connections 
-                      WHERE (requester_user_id = ? OR LOWER(requester_email) = ?)
-                  )
-                  OR p.user_id IN (
-                      SELECT business_id FROM supplier_connections 
-                      WHERE (supplier_user_id = ? OR LOWER(supplier_email) = ?)
-                  )
+                  OR (rel.supplier_email IS NOT NULL AND ? != '' AND LOWER(rel.supplier_email) = ?)
+                  OR (LOWER(TRIM(COALESCE(p.supplier_name, ''))) = ? AND ? != '')
+                  OR (LOWER(TRIM(COALESCE(p.supplier_name, ''))) = ? AND ? != '')
+                  OR (LOWER(TRIM(COALESCE(p.supplier_name, ''))) = ? AND ? != '')
               )
             ORDER BY p.id DESC
         `).all(
             userId, 
             userId, 
-            userEmail, 
+            userEmail, userEmail, 
             bizName, bizName, 
             username, username, 
-            userEmail, userEmail,
-            userId, userEmail,
-            userId, userEmail,
-            userId, userEmail
+            userEmail, userEmail
         );
 
         for (const pur of incomingPurchases) {
             let existingOrder = await db.prepare(`
                 SELECT id, status FROM business_orders 
-                WHERE user_id = ? AND (source_purchase_id = ? OR source_purchase_number = ? OR order_number = ?)
-            `).get(userId, pur.id, pur.purchase_number, pur.purchase_number);
+                WHERE user_id = ?
+                  AND (
+                    source_purchase_id = ?
+                    OR (source_buyer_id = ? AND source_purchase_number = ?)
+                  )
+            `).get(userId, pur.id, pur.user_id, pur.purchase_number);
 
             const buyerDisplayName = pur.buyer_biz_name || pur.buyer_username || pur.buyer_email || `Customer #${pur.user_id}`;
             const targetStatus = pur.status === 'Paid' ? 'Invoiced' 

@@ -587,24 +587,35 @@ const warehouseController = {
             const userId = req.user.id;
             const now = new Date().toISOString();
 
-            // 1. Resolve source and destination warehouses
+            // 1. Resolve source and destination warehouses (supporting 'main-store' / Main Showroom + Warehouse)
+            const isMainLoc = (val) => {
+                const s = String(val || '').trim().toLowerCase();
+                return ['main-store', 'main store', 'main showroom', 'main godown', 'general'].includes(s);
+            };
+            const fromIsMain = isMainLoc(from_warehouse_id);
+            const toIsMain = isMainLoc(to_warehouse_id);
+
             let fromWh = null, toWh = null;
-            try {
-                fromWh = await db.prepare(
-                    'SELECT * FROM warehouses WHERE user_id = ? AND (id = ? OR LOWER(name) = ? OR LOWER(code) = ?) LIMIT 1'
-                ).get(userId, from_warehouse_id, String(from_warehouse_id).toLowerCase(), String(from_warehouse_id).toLowerCase());
-            } catch (e) {}
+            if (!fromIsMain) {
+                try {
+                    fromWh = await db.prepare(
+                        'SELECT * FROM warehouses WHERE user_id = ? AND (CAST(id AS TEXT) = ? OR LOWER(name) = ? OR LOWER(code) = ?) LIMIT 1'
+                    ).get(userId, String(from_warehouse_id), String(from_warehouse_id).toLowerCase(), String(from_warehouse_id).toLowerCase());
+                } catch (e) {}
+            }
 
-            try {
-                toWh = await db.prepare(
-                    'SELECT * FROM warehouses WHERE user_id = ? AND (id = ? OR LOWER(name) = ? OR LOWER(code) = ?) LIMIT 1'
-                ).get(userId, to_warehouse_id, String(to_warehouse_id).toLowerCase(), String(to_warehouse_id).toLowerCase());
-            } catch (e) {}
+            if (!toIsMain) {
+                try {
+                    toWh = await db.prepare(
+                        'SELECT * FROM warehouses WHERE user_id = ? AND (CAST(id AS TEXT) = ? OR LOWER(name) = ? OR LOWER(code) = ?) LIMIT 1'
+                    ).get(userId, String(to_warehouse_id), String(to_warehouse_id).toLowerCase(), String(to_warehouse_id).toLowerCase());
+                } catch (e) {}
+            }
 
-            const fromWhName = fromWh ? fromWh.name : String(from_warehouse_id);
-            const fromWhId = fromWh ? fromWh.id : from_warehouse_id;
-            const toWhName = toWh ? toWh.name : String(to_warehouse_id);
-            const toWhId = toWh ? toWh.id : to_warehouse_id;
+            const fromWhName = fromIsMain ? 'Main Store' : (fromWh ? fromWh.name : String(from_warehouse_id));
+            const fromWhId = fromIsMain ? 'main-store' : (fromWh ? fromWh.id : from_warehouse_id);
+            const toWhName = toIsMain ? 'Main Store' : (toWh ? toWh.name : String(to_warehouse_id));
+            const toWhId = toIsMain ? 'main-store' : (toWh ? toWh.id : to_warehouse_id);
 
             // 2. Find source product in stock or business_products
             let sourceProd = null;
@@ -675,30 +686,8 @@ const warehouseController = {
                 } catch(e) {}
             }
 
-            // Search 2e: Auto-initialize missing product entry for source warehouse if needed
             if (!sourceProd) {
-                const initialQty = Math.max(131, transQty);
-                const prodName = typeof stock_id === 'string' ? stock_id : 'nokia';
-                try {
-                    const insRes = await db.prepare(`
-                        INSERT INTO business_products (
-                            user_id, name, sku, category, unit, quantity, 
-                            purchase_price, selling_price, warehouse_id, stock_status, 
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, 'Electronics', 'PCS', ?, 9000, 9000, ?, 'In Stock', ?, ?)
-                    `).run(
-                        userId,
-                        prodName,
-                        'mnb-09-op',
-                        initialQty,
-                        fromWhName,
-                        now,
-                        now
-                    );
-                    sourceProd = await db.prepare('SELECT * FROM business_products WHERE id = ?').get(insRes.lastInsertRowid);
-                } catch(e) {
-                    sourceProd = { id: 1, name: prodName, quantity: 131, purchase_price: 9000, unit: 'PCS' };
-                }
+                return sendError(res, `Product not found in ${fromIsMain ? 'Main Showroom' : fromWhName}.`, 404);
             }
 
             const currentAvail = parseFloat(stockRow ? stockRow.quantity : (sourceProd ? sourceProd.quantity : 0)) || 0;

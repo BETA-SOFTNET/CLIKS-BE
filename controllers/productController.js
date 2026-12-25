@@ -107,8 +107,25 @@ const productController = {
         } = req.body || {};
         
         if (!name) return sendError(res, 'Product name is required', 400);
-        if (req.body?.product_type !== 'service' && (!warehouse_id && !warehouse)) {
-            return sendError(res, 'Create warehouse first', 400);
+        const requestedWh = String(warehouse_id || warehouse || 'Main Store').trim();
+        const isMainLocation = !requestedWh || ['main store', 'main showroom', 'main godown', 'main-store', 'general'].includes(requestedWh.toLowerCase());
+        if (req.body?.product_type !== 'service' && !isMainLocation) {
+            try {
+                const uRow = await db.prepare('SELECT tier, active_subscriptions FROM users WHERE id = ?').get(req.user.id);
+                const enabledTiers = new Set(['standard plan', 'standard', 'growth plan', 'growth', 'elite suite', 'elite plan', 'elite', 'trial plan', 'trial']);
+                const tLower = String(uRow?.tier || '').trim().toLowerCase();
+                let hasWh = enabledTiers.has(tLower);
+                if (!hasWh && uRow?.active_subscriptions) {
+                    const subs = typeof uRow.active_subscriptions === 'string' ? JSON.parse(uRow.active_subscriptions) : uRow.active_subscriptions;
+                    const bizPlan = String(subs?.business?.plan || '').trim().toLowerCase();
+                    if (enabledTiers.has(bizPlan)) hasWh = true;
+                    const addons = subs?.business?.addons || subs?.addons || {};
+                    if (Number(addons?.warehouses || 0) > 0) hasWh = true;
+                }
+                if (!hasWh) {
+                    return sendError(res, 'Warehouse is not enabled for your account. Products can only be added to Main Showroom.', 403);
+                }
+            } catch (_) {}
         }
         const resolvedHsn = hsn_code || hsn_sac || hsn || null;
 
@@ -141,8 +158,8 @@ const productController = {
             } catch (_) {}
         }
 
-        const resolvedWarehouseId = warehouse_id || warehouse || 'Main Godown';
-        const resolvedWarehouse = warehouse || warehouse_id || 'Main Godown';
+        const resolvedWarehouseId = isMainLocation ? 'Main Store' : (warehouse_id || warehouse || 'Main Store');
+        const resolvedWarehouse = isMainLocation ? 'Main Store' : (warehouse || warehouse_id || 'Main Store');
         const resolvedBrand = brand || req.body?.brand || null;
         const resolvedProductType = product_type || req.body?.product_type || 'product';
         const resolvedDisplayName = display_name || short_name || null;

@@ -340,6 +340,41 @@ const billingController = {
                 }
             }
 
+            // Deduct stock directly from business_products (Main Showroom or Warehouse) on non-draft invoices
+            if (finalStatus !== 'Draft' && Array.isArray(parsedItems)) {
+                const invoiceLoc = req.body.warehouse_id || req.body.stock_location || null;
+                for (const it of parsedItems) {
+                    const sellQty = (parseFloat(it.quantity) || 0) + (parseFloat(it.free_quantity) || 0);
+                    if (sellQty <= 0) continue;
+                    const prodId = it.product_id || it.id;
+                    const itemName = String(it.description || it.name || '').trim();
+                    const itemLoc = it.warehouse_id || invoiceLoc;
+                    try {
+                        let bpProd = null;
+                        if (prodId && !isNaN(Number(prodId))) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type, warehouse_id FROM business_products WHERE id = ? AND user_id = ?').get(Number(prodId), req.user.id);
+                        }
+                        if (!bpProd && itemName && itemLoc) {
+                            const isMainLoc = ['main store', 'main showroom', 'main godown', 'main-store', 'general'].includes(String(itemLoc).toLowerCase());
+                            if (isMainLoc) {
+                                bpProd = await db.prepare("SELECT id, quantity, product_type, warehouse_id FROM business_products WHERE user_id = ? AND LOWER(TRIM(name)) = ? AND (warehouse_id IS NULL OR TRIM(warehouse_id) = '' OR LOWER(TRIM(warehouse_id)) IN ('main store', 'main showroom', 'main godown', 'main-store', 'general')) LIMIT 1").get(req.user.id, itemName.toLowerCase());
+                            } else {
+                                bpProd = await db.prepare('SELECT id, quantity, product_type, warehouse_id FROM business_products WHERE user_id = ? AND LOWER(TRIM(name)) = ? AND LOWER(TRIM(warehouse_id)) = ? LIMIT 1').get(req.user.id, itemName.toLowerCase(), String(itemLoc).toLowerCase());
+                            }
+                        }
+                        if (!bpProd && itemName) {
+                            bpProd = await db.prepare('SELECT id, quantity, product_type, warehouse_id FROM business_products WHERE user_id = ? AND LOWER(TRIM(name)) = ? LIMIT 1').get(req.user.id, itemName.toLowerCase());
+                        }
+                        if (bpProd && bpProd.product_type !== 'service' && (parseFloat(bpProd.quantity) || 0) < 999000) {
+                            const nextQty = Math.max(0, (parseFloat(bpProd.quantity) || 0) - sellQty);
+                            const nextStatus = nextQty <= 0 ? 'Out of Stock' : 'In Stock';
+                            await db.prepare('UPDATE business_products SET quantity = ?, stock_status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                .run(nextQty, nextStatus, now, bpProd.id, req.user.id);
+                        }
+                    } catch (_) {}
+                }
+            }
+
             const createdInvoice = await db.prepare('SELECT * FROM business_invoices WHERE id = ?').get(result.lastInsertRowid);
             if (createdInvoice) {
                 if (!createdInvoice.billed_by) createdInvoice.billed_by = billedByName;

@@ -849,14 +849,15 @@ const caController = {
     },
 
     sendInvitation: async (req, res) => {
-        const { email } = req.body;
-        if (!email || !email.includes('@')) {
-            return sendError(res, 'Valid receiver email is required', 400);
+        const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+        if (!cleanEmail || !emailRegex.test(cleanEmail)) {
+            return sendError(res, 'Please enter a valid email address (e.g., accountant@bnxmail.com)', 400);
         }
         
         try {
             // Check self-invitation
-            if (req.user.email && req.user.email.toLowerCase() === email.toLowerCase()) {
+            if (req.user.email && req.user.email.toLowerCase() === cleanEmail) {
                 return sendError(res, 'You cannot invite yourself as a CA', 400);
             }
 
@@ -864,7 +865,7 @@ const caController = {
             const existing = await db.prepare(`
                 SELECT * FROM ca_invitations 
                 WHERE sender_id = ? AND LOWER(receiver_email) = LOWER(?)
-            `).get(req.user.id, email);
+            `).get(req.user.id, cleanEmail);
 
             if (existing) {
                 if (existing.status === 'Accepted') {
@@ -874,9 +875,13 @@ const caController = {
                 }
             }
 
-            // Look up CA ID
-            const caUser = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
-            const receiverId = caUser ? caUser.id : null;
+            // Look up registered user by email — reject non-existent email addresses
+            const caUser = await db.prepare("SELECT id, email FROM users WHERE LOWER(email) = LOWER(?)").get(cleanEmail);
+            if (!caUser) {
+                return sendError(res, `No registered accountant/user found with email "${cleanEmail}". Please check the email address.`, 404);
+            }
+            const receiverId = caUser.id;
+            const email = cleanEmail;
 
             // Get sender name / business name from users table
             const sender = await db.prepare("SELECT username, email, business_name FROM users WHERE id = ?").get(req.user.id);

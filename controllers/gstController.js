@@ -486,7 +486,9 @@ const gstController = {
 
     getReconciliations: async (req, res) => {
         try {
-            const reconciliations = await db.prepare("SELECT * FROM gst_invoices WHERE user_id = ? AND is_reconciliation = 'true'").all(req.user.id);
+            const isPg = !db.raw;
+            const isRecon = isPg ? `COALESCE(is_reconciliation::text, 'false') IN ('true', '1', 't')` : `is_reconciliation = 'true'`;
+            const reconciliations = await db.prepare(`SELECT * FROM gst_invoices WHERE user_id = ? AND ${isRecon} ORDER BY id DESC`).all(req.user.id);
             return sendSuccess(res, reconciliations, 'Reconciliations fetched');
         } catch (e) {
             console.error('[GST Controller] getReconciliations error:', e);
@@ -550,15 +552,19 @@ const gstController = {
                 return sendSuccess(res, { id }, 'Reconciliation status updated');
             } else {
                 // Insert new record
+                const isPg = !db.raw;
+                const reconInvNum = req.body.invoice_number || `REC-${Date.now().toString().slice(-6)}`;
+                const reconInvDate = req.body.invoice_date || now.split('T')[0];
+                const reconFlag = isPg ? true : 'true';
                 const result = await db.prepare(`
                     INSERT INTO gst_invoices (
-                        user_id, vendor_gstin, vendor_name, client_name, customer_name, amount, taxable_value, total_tax,
+                        user_id, invoice_number, invoice_date, vendor_gstin, vendor_name, client_name, customer_name, amount, taxable_value, total_tax,
                         cgst_amount, sgst_amount, igst_amount, eligible_itc,
                         invoice_match_status, is_reconciliation, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'true', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 `).run(
-                    req.user.id, vendor_gstin, vendor_name, vendor_name || 'Vendor', vendor_name || 'Vendor', amt, taxable, tax,
-                    cgst, sgst, igst, tax, match_status || 'matched', now, now
+                    req.user.id, reconInvNum, reconInvDate, vendor_gstin, vendor_name, vendor_name || 'Vendor', vendor_name || 'Vendor', amt, taxable, tax,
+                    cgst, sgst, igst, tax, match_status || 'matched', reconFlag, now, now
                 );
                 return sendSuccess(res, { id: result.lastInsertRowid }, 'Reconciliation entry added');
             }

@@ -139,10 +139,24 @@ const crmController = {
             const business_name = body.business_name || company || null;
             const contact_person = body.contact_person || name || null;
             const gstin = rawGstin || null;
-            const panVal = body.pan_number || body.pan || null;
+            const panVal = body.pan_number || body.pan ? String(body.pan_number || body.pan).trim().toUpperCase() : null;
             const pan = panVal;
             const pan_number = panVal;
             const email = rawEmail || null;
+
+            // Duplicate check for GSTIN, Email, and PAN per business user
+            if (gstin) {
+                const dupGstin = await db.prepare('SELECT id FROM business_customers WHERE user_id = ? AND UPPER(TRIM(gstin)) = ? LIMIT 1').get(userId, gstin);
+                if (dupGstin) return sendError(res, `Customer with GSTIN "${gstin}" already exists.`, 409);
+            }
+            if (email) {
+                const dupEmail = await db.prepare('SELECT id FROM business_customers WHERE user_id = ? AND LOWER(TRIM(email)) = ? LIMIT 1').get(userId, email);
+                if (dupEmail) return sendError(res, `Customer with email "${email}" already exists.`, 409);
+            }
+            if (panVal) {
+                const dupPan = await db.prepare('SELECT id FROM business_customers WHERE user_id = ? AND (UPPER(TRIM(pan)) = ? OR UPPER(TRIM(pan_number)) = ?) LIMIT 1').get(userId, panVal, panVal);
+                if (dupPan) return sendError(res, `Customer with PAN "${panVal}" already exists.`, 409);
+            }
             const phoneVal = rawPhone || null;
             const phone = phoneVal;
             const phone_number = phoneVal;

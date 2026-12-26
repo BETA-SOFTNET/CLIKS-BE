@@ -430,8 +430,8 @@ const b2bConnectionService = {
         `).get(userId, supplierUser.id, supplierUser.id, userId);
 
         const now = new Date().toISOString();
-        const buyerUser = await db.prepare('SELECT id, email, username, business_name FROM users WHERE id = ?').get(userId);
-        const buyerName = buyerUser ? (buyerUser.business_name || buyerUser.username || 'Connected Buyer') : 'Connected Buyer';
+        const buyerUser = await db.prepare('SELECT id, email, full_name, username, business_name FROM users WHERE id = ?').get(userId);
+        const buyerName = buyerUser ? (buyerUser.full_name || buyerUser.business_name || buyerUser.username || 'Connected Buyer') : 'Connected Buyer';
 
         if (!connection) {
             try {

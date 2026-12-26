@@ -259,14 +259,33 @@ const customerController = {
                 const b2bConnectionService = require('../utils/b2bConnectionService');
                 const b2bConns = await b2bConnectionService.getConnectionsForUser(userId);
                 
-                (b2bConns || []).forEach(b => {
+                for (const b of (b2bConns || [])) {
                     const isTarget = b.target_user_id === userId || (b.target_email && b.target_email.toLowerCase() === (req.user.email || '').toLowerCase());
-                    const otherName = isTarget ? b.requester_business_name : b.target_business_name;
+                    let otherName = isTarget ? b.requester_business_name : b.target_business_name;
                     const otherEmail = isTarget ? b.requester_email : b.target_email;
+                    const otherUserId = isTarget ? b.requester_user_id : b.target_user_id;
+
+                    // Prefer real user full_name / business_name over email prefix
+                    try {
+                        let uRow = null;
+                        if (otherUserId) {
+                            uRow = await db.prepare('SELECT full_name, business_name, username FROM users WHERE id = ?').get(otherUserId);
+                        } else if (otherEmail) {
+                            uRow = await db.prepare('SELECT full_name, business_name, username FROM users WHERE LOWER(email) = LOWER(?)').get(otherEmail);
+                        }
+                        if (uRow) {
+                            const emailPrefix = otherEmail ? String(otherEmail).split('@')[0].toLowerCase() : '';
+                            const preferred = uRow.full_name || uRow.business_name || (uRow.username && uRow.username.toLowerCase() !== emailPrefix ? uRow.username : null);
+                            if (preferred) otherName = preferred;
+                        }
+                    } catch (_) {}
 
                     const existingInNorm = normalized.find(nc => nc.email && nc.email.toLowerCase() === (otherEmail || '').toLowerCase());
                     
                     if (existingInNorm) {
+                        if (otherName && existingInNorm.name && existingInNorm.name.toLowerCase() === (otherEmail || '').split('@')[0].toLowerCase()) {
+                            existingInNorm.name = otherName;
+                        }
                         existingInNorm.b2b_connection_id = b.id;
                         existingInNorm.connection_type = 'Supplier Connection Request';
                         existingInNorm.request_date = b.created_at ? b.created_at.split('T')[0] : '';
@@ -303,7 +322,7 @@ const customerController = {
                             outstanding_balance: 0
                         });
                     }
-                });
+                }
             } catch (b2bErr) {
                 console.warn('[Customer Controller] B2B request merge warning:', b2bErr.message);
             }

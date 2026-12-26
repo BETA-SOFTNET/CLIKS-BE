@@ -48,6 +48,59 @@ function isFreeOrTrialPlan(planName) {
   return !lower || lower.includes('free') || lower.includes('trial');
 }
 
+function computeFinancialYearCycle({ annualPriceExclGst = 0, purchaseDate = new Date() }) {
+  const price = Number(annualPriceExclGst) || 0;
+  const d = purchaseDate instanceof Date ? new Date(purchaseDate.getTime()) : new Date(purchaseDate);
+  const todayUtc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth(); // 0-indexed: 3 = April
+  const day = d.getUTCDate();
+
+  let nextApr1Utc;
+  let prevApr1Utc;
+  if (m === 3 && day === 1) {
+    // Exactly April 1: no stub needed
+    nextApr1Utc = todayUtc;
+    prevApr1Utc = Date.UTC(y - 1, 3, 1);
+  } else if (m < 3) {
+    // Jan 1 - Mar 31: upcoming April 1 is same year
+    nextApr1Utc = Date.UTC(y, 3, 1);
+    prevApr1Utc = Date.UTC(y - 1, 3, 1);
+  } else {
+    // Apr 2 - Dec 31: upcoming April 1 is next year
+    nextApr1Utc = Date.UTC(y + 1, 3, 1);
+    prevApr1Utc = Date.UTC(y, 3, 1);
+  }
+
+  const nextApr1Date = new Date(nextApr1Utc);
+  const finalExpiryUtc = Date.UTC(nextApr1Date.getUTCFullYear() + 1, 3, 1);
+  const stubDays = Math.max(0, Math.round((nextApr1Utc - todayUtc) / MS_PER_DAY));
+  const daysInStubYear = Math.max(365, Math.round((nextApr1Utc - prevApr1Utc) / MS_PER_DAY));
+  const fullYearDays = Math.max(365, Math.round((finalExpiryUtc - nextApr1Utc) / MS_PER_DAY));
+
+  const stubAmount = stubDays > 0 ? round2(price * (stubDays / daysInStubYear)) : 0;
+  const fullYearAmount = round2(price);
+  const totalExclGst = round2(stubAmount + fullYearAmount);
+  const gstAmount = round2(totalExclGst * 0.18);
+  const totalInclGst = round2(totalExclGst + gstAmount);
+
+  return {
+    isFyAligned: true,
+    stubDays,
+    daysInStubYear,
+    fullYearDays,
+    totalValidityDays: stubDays + fullYearDays,
+    stubAmount,
+    fullYearAmount,
+    totalExclGst,
+    gstAmount,
+    totalInclGst,
+    nextApril1Date: new Date(nextApr1Utc).toISOString(),
+    finalExpiryDate: new Date(finalExpiryUtc).toISOString(),
+    startDate: new Date(todayUtc).toISOString()
+  };
+}
+
 function computeProratedUpgrade({
   currentSub = null,
   currentTierName = '',
@@ -76,6 +129,32 @@ function computeProratedUpgrade({
     expiryMs > nowMs;
 
   if (!hasValidActiveCycle) {
+    if (String(billingCycle || '').toLowerCase() === 'fy_annual') {
+      const fy = computeFinancialYearCycle({ annualPriceExclGst: newPrice, purchaseDate: new Date(nowMs) });
+      return {
+        isProratedUpgrade: false,
+        isFyAligned: true,
+        keepsOriginalExpiry: false,
+        stubDays: fy.stubDays,
+        stubAmount: fy.stubAmount,
+        fullYearAmount: fy.fullYearAmount,
+        nextApril1Date: fy.nextApril1Date,
+        totalCycleDays: fy.totalValidityDays,
+        remainingDays: fy.totalValidityDays,
+        oldPlanName,
+        oldPlanPrice: oldPrice,
+        oldPlanRemainingCredit: 0,
+        newPlanName,
+        newPlanPrice: newPrice,
+        newPlanRemainingAmount: fy.totalExclGst,
+        payableExclGst: fy.totalExclGst,
+        gstAmount: fy.gstAmount,
+        payableInclGst: fy.totalInclGst,
+        newExpiryDate: fy.finalExpiryDate,
+        startDate: fy.startDate
+      };
+    }
+
     const defaultExpiry = new Date(nowMs + cycleDaysDefault * MS_PER_DAY).toISOString();
     const gstAmount = round2(newPrice * 0.18);
     return {
@@ -153,5 +232,6 @@ function computeProratedUpgrade({
 module.exports = {
   PLAN_PRICE_CATALOG,
   resolvePlanPrice,
+  computeFinancialYearCycle,
   computeProratedUpgrade
 };

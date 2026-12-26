@@ -376,4 +376,28 @@ const getSubscriptionDetails = async (req, res) => {
   return sendSuccess(res, subscriptionDetails);
 };
 
-module.exports = { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial };
+// ── POST /subscription/preview-switch ────────────────────────────────────────
+const previewSubscriptionSwitch = async (req, res) => {
+  const { computeProratedUpgrade } = require('../utils/subscriptionProration');
+  const { category = 'business', newPlanName, newPlanPrice, billingCycle = 'yearly' } = req.body || {};
+  if (!newPlanName) {
+    return sendError(res, 'newPlanName is required', 400, 'BAD_REQUEST');
+  }
+
+  const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!user) return sendError(res, 'User not found', 404, 'NOT_FOUND');
+
+  const safe = safeUser(user);
+  const currentSub = safe.active_subscriptions?.[category] || null;
+  const preview = computeProratedUpgrade({
+    currentSub,
+    currentTierName: category === 'business' ? safe.tier : (currentSub?.plan || ''),
+    newPlanName,
+    newPlanPriceExclGst: newPlanPrice,
+    billingCycle
+  });
+
+  return sendSuccess(res, preview, 'Subscription proration preview calculated');
+};
+
+module.exports = { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial, previewSubscriptionSwitch };

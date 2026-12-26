@@ -1,9 +1,12 @@
 const express = require('express');
 const router = express.Router();
-const { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial } = require('../controllers/profileController');
+const { getProfile, updateProfile, changePassword, getSubscriptionDetails, startTrial, previewSubscriptionSwitch } = require('../controllers/profileController');
 
 // GET    /profile/subscription/:email - Get subscription details
 router.get('/subscription/:email', getSubscriptionDetails);
+
+// POST   /profile/subscription/preview-switch - Day-exact proration preview for plan upgrade
+router.post('/subscription/preview-switch', previewSubscriptionSwitch);
 
 // POST   /profile/start-trial        - Activate admin-configured trial period for eligible account
 router.post('/start-trial', startTrial);

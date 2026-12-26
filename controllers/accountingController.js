@@ -180,7 +180,12 @@ const accountingController = {
                 return sendError(res, 'Access Denied: You are not authorized to perform this operation.', 403);
             }
 
-            const acc = await db.prepare("SELECT * FROM accounting WHERE id = ? AND user_id = ?").get(id, req.user.id);
+            let acc = await db.prepare("SELECT * FROM accounting WHERE id = ? AND user_id = ? AND entry_type = 'AccountConfig'").get(id, req.user.id);
+            let isBankTable = false;
+            if (!acc) {
+                acc = await db.prepare("SELECT id, user_id, COALESCE(NULLIF(bank_name, ''), account_holder, 'Bank Account') as account_name FROM bank_accounts WHERE id = ? AND user_id = ?").get(id, req.user.id);
+                if (acc) isBankTable = true;
+            }
             if (!acc) return sendError(res, 'Account not found', 404);
 
             // Check if any transactions exist for this account (matching on account_name)
@@ -189,7 +194,11 @@ const accountingController = {
                 return sendError(res, 'This account contains transactions and cannot be deleted. Please deactivate or archive the account instead.', 400);
             }
 
-            await db.prepare('DELETE FROM accounting WHERE id = ? AND user_id = ?').run(id, req.user.id);
+            if (isBankTable) {
+                await db.prepare('DELETE FROM bank_accounts WHERE id = ? AND user_id = ?').run(id, req.user.id);
+            } else {
+                await db.prepare('DELETE FROM accounting WHERE id = ? AND user_id = ?').run(id, req.user.id);
+            }
             return sendSuccess(res, null, 'Account deleted');
         } catch (error) {
             console.error('[Accounting deleteAccount] Error:', error);
@@ -899,7 +908,7 @@ const accountingController = {
         try {
             let accounts = await db.prepare("SELECT * FROM accounting WHERE user_id = ? AND entry_type = 'AccountConfig'").all(req.user.id);
             
-            // If empty for this user, check bank_accounts or fallback to system-wide accounts
+            // Strict per-user isolation: only check this user's bank_accounts if accounting has none
             if (!accounts || accounts.length === 0) {
                 const bAccounts = await db.prepare("SELECT * FROM bank_accounts WHERE user_id = ?").all(req.user.id);
                 if (bAccounts && bAccounts.length > 0) {
@@ -916,26 +925,7 @@ const accountingController = {
                         status: b.status || 'Active'
                     }));
                 } else {
-                    const sysAcc = await db.prepare("SELECT * FROM accounting WHERE entry_type = 'AccountConfig'").all();
-                    if (sysAcc && sysAcc.length > 0) {
-                        accounts = sysAcc;
-                    } else {
-                        const sysBanks = await db.prepare("SELECT * FROM bank_accounts").all();
-                        if (sysBanks && sysBanks.length > 0) {
-                            accounts = sysBanks.map(b => ({
-                                id: b.id,
-                                user_id: b.user_id,
-                                entry_type: 'AccountConfig',
-                                account_name: b.bank_name || b.account_holder || 'Bank Account',
-                                account_number: b.account_number || '',
-                                balance: b.current_balance ?? b.opening_balance ?? 0,
-                                bank_name: b.bank_name,
-                                ifsc_code: b.ifsc,
-                                branch_name: b.branch,
-                                status: b.status || 'Active'
-                            }));
-                        }
-                    }
+                    accounts = [];
                 }
             }
             const transactions = await db.prepare("SELECT mode, entry_type, SUM(amount) as total FROM accounting WHERE user_id = ? AND entry_type IN ('income', 'expense') GROUP BY mode, entry_type").all(req.user.id);

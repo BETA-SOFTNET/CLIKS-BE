@@ -46,30 +46,8 @@ const bankAccountController = {
                 `).all(userId);
             } catch (accErr) {}
 
-            let allSysBanks = [];
-            let allAccBanks = [];
-            try {
-                allSysBanks = await db.prepare("SELECT * FROM bank_accounts ORDER BY id ASC").all();
-            } catch (e) {}
-            try {
-                allAccBanks = await db.prepare(`
-                    SELECT 
-                        id,
-                        COALESCE(NULLIF(bank_name, ''), account_name, 'Bank') as bank_name,
-                        account_name as account_holder,
-                        account_name,
-                        account_number,
-                        ifsc_code as ifsc,
-                        branch_name as branch,
-                        CAST(COALESCE(balance, 0) as REAL) as current_balance,
-                        CAST(COALESCE(balance, 0) as REAL) as opening_balance,
-                        status
-                    FROM accounting 
-                    WHERE entry_type = 'AccountConfig' AND LOWER(account_name) NOT LIKE '%cash%'
-                `).all();
-            } catch (e) {}
-
-            let allBanks = [...(accounts || []), ...(accRows || []), ...(allSysBanks || []), ...(allAccBanks || [])];
+            // Strict per-user isolation: never merge bank accounts from other users
+            let allBanks = [...(accounts || []), ...(accRows || [])];
 
             // Deduplicate by account_number / id / bank_name
             const deduplicated = [];

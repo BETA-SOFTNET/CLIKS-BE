@@ -27,7 +27,9 @@ const initColumns = async () => {
     'gstin TEXT',
     'state_registered TEXT',
     'address TEXT',
-    'pincode TEXT'
+    'city TEXT',
+    'pincode TEXT',
+    'phone TEXT'
   ];
   for (const col of columns) {
     try {
@@ -118,7 +120,9 @@ const safeUser = (user) => {
   safe.gstin = user.gstin || null;
   safe.state_registered = user.state_registered || null;
   safe.address = user.address || null;
+  safe.city = user.city || null;
   safe.pincode = user.pincode || null;
+  safe.phone = user.phone || null;
 
   if (user.settings) {
     try {
@@ -127,7 +131,9 @@ const safeUser = (user) => {
       if (!safe.business_name) safe.business_name = s.companyName || s.business_name || s.company_name || null;
       if (!safe.state_registered) safe.state_registered = s.stateRegistered || s.state_registered || null;
       if (!safe.address) safe.address = s.registeredAddress || s.address || null;
+      if (!safe.city) safe.city = s.city || null;
       if (!safe.pincode) safe.pincode = s.pincode || null;
+      if (!safe.phone) safe.phone = s.phone || s.mobile || null;
     } catch (e) {}
   }
 
@@ -194,10 +200,10 @@ const getProfile = async (req, res) => {
 // ── PATCH / — Update username, email, or avatar ───────────────────────────────
 const updateProfile = async (req, res) => {
   const bodyData = { ...req.query, ...req.body };
-  const { username, email, name, avatar_data, avatar_name, tier, subscription_days_remaining, active_subscriptions, favorite_products, business_name, gstin, state_registered, address, pincode } = bodyData;
+  const { username, email, name, avatar_data, avatar_name, tier, subscription_days_remaining, active_subscriptions, favorite_products, business_name, gstin, state_registered, address, city, pincode, phone } = bodyData;
   const targetUsername = username || name;
 
-  if (!targetUsername && !email && !avatar_data && tier === undefined && subscription_days_remaining === undefined && active_subscriptions === undefined && favorite_products === undefined && business_name === undefined && gstin === undefined && state_registered === undefined && address === undefined && pincode === undefined) {
+  if (!targetUsername && !email && !avatar_data && tier === undefined && subscription_days_remaining === undefined && active_subscriptions === undefined && favorite_products === undefined && business_name === undefined && gstin === undefined && state_registered === undefined && address === undefined && city === undefined && pincode === undefined && phone === undefined) {
     return sendError(res, 'Provide at least one field to update', 400, 'BAD_REQUEST');
   }
 
@@ -258,7 +264,9 @@ const updateProfile = async (req, res) => {
     if (gstin !== undefined && gstin !== null) { updates.push('gstin = ?'); params.push(gstin); }
     if (state_registered !== undefined && state_registered !== null) { updates.push('state_registered = ?'); params.push(state_registered); }
     if (address !== undefined && address !== null) { updates.push('address = ?'); params.push(address); }
+    if (city !== undefined && city !== null) { updates.push('city = ?'); params.push(city); }
     if (pincode !== undefined && pincode !== null) { updates.push('pincode = ?'); params.push(pincode); }
+    if (phone !== undefined && phone !== null) { updates.push('phone = ?'); params.push(phone); }
     updates.push('updated_at = ?');
     params.push(new Date().toISOString());
   }

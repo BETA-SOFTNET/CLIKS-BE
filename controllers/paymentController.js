@@ -18,6 +18,39 @@ const initColumns = async () => {
             await db.prepare(`ALTER TABLE business_payments ADD COLUMN ${col}`).run();
         } catch (e) {}
     }
+
+    const dbType = process.env.DB_TYPE || 'sqlite';
+    const idType = dbType === 'postgres' ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+    try {
+        await db.prepare(`
+            CREATE TABLE IF NOT EXISTS subscription_orders (
+                id ${idType},
+                user_id INTEGER NOT NULL,
+                order_id TEXT NOT NULL,
+                plan_name TEXT,
+                amount REAL NOT NULL,
+                subtotal_excl_gst REAL,
+                gst_amount REAL,
+                currency TEXT DEFAULT 'INR',
+                addons_json TEXT,
+                billing_name TEXT,
+                billing_phone TEXT,
+                billing_address TEXT,
+                billing_city TEXT,
+                billing_state TEXT,
+                billing_pincode TEXT,
+                status TEXT DEFAULT 'PENDING',
+                created_at TEXT,
+                updated_at TEXT
+            )
+        `).run();
+    } catch (e) {}
+
+    for (const uCol of ['phone TEXT', 'city TEXT', 'address TEXT', 'state_registered TEXT', 'pincode TEXT']) {
+        try {
+            await db.prepare(`ALTER TABLE users ADD COLUMN ${uCol}`).run();
+        } catch (e) {}
+    }
 };
 initColumns();
 
@@ -667,7 +700,67 @@ const paymentController = {
         const planName = req.body?.planName || req.body?.plan_name || '';
         const addons = Array.isArray(req.body?.addons) ? req.body.addons : [];
         const gstAmount = req.body?.gstAmount !== undefined ? Number(req.body.gstAmount) : undefined;
+        const subtotalExclGst = req.body?.subtotalExclGst !== undefined ? Number(req.body.subtotalExclGst) : undefined;
+        const billingDetails = req.body?.billingDetails || {};
         if (!amount) return sendError(res, 'Amount is required', 400);
+
+        const billingPhone = String(billingDetails.phone || '').trim();
+        const billingAddress = String(billingDetails.address || '').trim();
+        const billingCity = String(billingDetails.city || '').trim();
+        const billingState = String(billingDetails.state || '').trim();
+        const billingPincode = String(billingDetails.pincode || '').trim();
+        const billingName = String(billingDetails.fullName || req.user?.name || '').trim();
+        const resolvedOrderId = orderId || `ORDER_${Date.now()}`;
+
+        // Persist billing address & phone number to user profile and subscription_orders
+        if (req.user?.id) {
+            const nowIso = new Date().toISOString();
+            try {
+                const userUpdates = [];
+                const userParams = [];
+                if (billingPhone) { userUpdates.push('phone = ?'); userParams.push(billingPhone); }
+                if (billingAddress) { userUpdates.push('address = ?'); userParams.push(billingAddress); }
+                if (billingCity) { userUpdates.push('city = ?'); userParams.push(billingCity); }
+                if (billingState) { userUpdates.push('state_registered = ?'); userParams.push(billingState); }
+                if (billingPincode) { userUpdates.push('pincode = ?'); userParams.push(billingPincode); }
+                if (userUpdates.length > 0) {
+                    userUpdates.push('updated_at = ?');
+                    userParams.push(nowIso, req.user.id);
+                    await db.prepare(`UPDATE users SET ${userUpdates.join(', ')} WHERE id = ?`).run(...userParams);
+                }
+            } catch (profileErr) {
+                console.warn('[Payment Controller] Failed to update user billing profile:', profileErr.message);
+            }
+
+            try {
+                await db.prepare(`
+                    INSERT INTO subscription_orders (
+                        user_id, order_id, plan_name, amount, subtotal_excl_gst, gst_amount, currency,
+                        addons_json, billing_name, billing_phone, billing_address, billing_city,
+                        billing_state, billing_pincode, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                `).run(
+                    req.user.id,
+                    resolvedOrderId,
+                    planName || null,
+                    parseFloat(amount),
+                    subtotalExclGst ?? null,
+                    gstAmount ?? null,
+                    currency || 'INR',
+                    JSON.stringify(addons),
+                    billingName || null,
+                    billingPhone || null,
+                    billingAddress || null,
+                    billingCity || null,
+                    billingState || null,
+                    billingPincode || null,
+                    nowIso,
+                    nowIso
+                );
+            } catch (orderErr) {
+                console.warn('[Payment Controller] Failed to log subscription_orders:', orderErr.message);
+            }
+        }
 
         try {
             const clientId = process.env.CASHFREE_CLIENT_ID;
@@ -679,8 +772,10 @@ const paymentController = {
                 .map(a => `${a.name || a.id} x${a.quantity || 1}`)
                 .join(', ');
 
+            const cleanCustomerPhone = (billingPhone || req.user?.phone || '9999999999').replace(/\D/g, '').slice(-10) || '9999999999';
+
             const payload = {
-                order_id: orderId || `ORDER_${Date.now()}`,
+                order_id: resolvedOrderId,
                 order_amount: parseFloat(amount),
                 order_currency: currency || 'INR',
                 ...(planName ? {
@@ -688,8 +783,8 @@ const paymentController = {
                 } : {}),
                 customer_details: {
                     customer_id: `CUST_${req.user?.id || 'GUEST'}`,
-                    customer_phone: (req.user?.phone || '9999999999').replace(/\D/g, '').slice(-10),
-                    customer_name: req.user?.name || 'CLIKS Account Holder',
+                    customer_phone: cleanCustomerPhone,
+                    customer_name: billingName || req.user?.name || 'CLIKS Account Holder',
                     customer_email: req.user?.email || 'user@cliksbusiness.com'
                 },
                 order_meta: {

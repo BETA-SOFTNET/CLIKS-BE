@@ -12,8 +12,8 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const PLAN_PRICE_CATALOG = {
   // Cliks Business (Annual Excl. GST)
-  'starter plan': 3000,
-  'starter': 3000,
+  'starter plan': 2988,
+  'starter': 2988,
   'micro plan': 6996,
   'micro': 6996,
   'standard plan': 10788,

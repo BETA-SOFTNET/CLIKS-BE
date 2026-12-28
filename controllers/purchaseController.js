@@ -20,6 +20,15 @@ const logBusinessAudit = async (userId, actionType, message, severity = 'INFO') 
     }
 };
 
+const ensurePurchaseClaimColumns = async () => {
+    for (const col of ['warranty_period TEXT', 'serial_number TEXT']) {
+        try {
+            await db.prepare(`ALTER TABLE business_purchases ADD COLUMN ${col}`).run();
+        } catch (e) {}
+    }
+};
+ensurePurchaseClaimColumns();
+
 function normalizePaymentMode(mode) {
     if (!mode) return 'Cash in Hand';
     const m = String(mode).toLowerCase();
@@ -238,6 +247,7 @@ const purchaseController = {
             supplier_name, supplier_gstin, billing_address, contact_number, warehouse_id,
             purchase_by, payment_status, payment_mode, bank_account_id, paid_amount,
             advance_amount, shipping_charge, round_off, place_of_supply, return_reason,
+            warranty_period, serial_number,
             subtotal, total_discount, total_tax, grand_total, items
         } = req.body;
 
@@ -257,7 +267,7 @@ const purchaseController = {
                     userId: req.user.id,
                     branchId: req.user.branch_id || req.body.branch_id || null,
                     docType: 'PURCHASE',
-                    prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (userSettings.prefixPurchase || 'PO-')),
+                    prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (doc_type === 'EXCHANGE' ? 'EXC-' : (doc_type === 'WARRANTY' ? 'WAR-' : (userSettings.prefixPurchase || 'PO-')))),
                     padding: 6
                 });
             } else {
@@ -277,7 +287,7 @@ const purchaseController = {
                         userId: req.user.id,
                         branchId: req.user.branch_id || req.body.branch_id || null,
                         docType: 'PURCHASE',
-                        prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (userSettings.prefixPurchase || 'PO-')),
+                        prefix: doc_type === 'BILL' ? 'BILL-' : (doc_type === 'RETURN' ? 'RET-' : (doc_type === 'EXCHANGE' ? 'EXC-' : (doc_type === 'WARRANTY' ? 'WAR-' : (userSettings.prefixPurchase || 'PO-')))),
                         padding: 6
                     });
                 }
@@ -302,6 +312,12 @@ const purchaseController = {
                     finalStatus = 'Pending';
                     finalPaymentStatus = 'pending';
                 }
+            } else if (doc_type === 'EXCHANGE') {
+                finalStatus = status || 'Replacement Pending';
+                finalPaymentStatus = payment_status || 'n/a';
+            } else if (doc_type === 'WARRANTY') {
+                finalStatus = status || 'Claim Submitted';
+                finalPaymentStatus = payment_status || 'n/a';
             } else if (doc_type === 'PO') {
                 const totalPaid = (parseFloat(paid_amount) || 0) + (parseFloat(advance_amount) || 0);
                 const gTotal = parseFloat(grand_total) || 0;
@@ -342,6 +358,13 @@ const purchaseController = {
             );
 
             const purchaseId = result.lastInsertRowid || result.id;
+
+            if (warranty_period || serial_number) {
+                try {
+                    await db.prepare('UPDATE business_purchases SET warranty_period = ?, serial_number = ? WHERE id = ?')
+                        .run(warranty_period || null, serial_number || null, purchaseId);
+                } catch (e) {}
+            }
 
             if (items && Array.isArray(items)) {
                 for (const item of items) {
@@ -384,8 +407,8 @@ const purchaseController = {
             }
 
             // 📦 If doc_type === 'RETURN', transactionally update physical inventory stock for the selected warehouse
-            // 📦 If doc_type === 'RETURN', transactionally update physical inventory stock for the selected warehouse
-            if (doc_type === 'RETURN' && items && Array.isArray(items)) {
+            // 📦 If doc_type === 'RETURN' or 'EXCHANGE', subtract defective quantity from physical inventory stock
+            if ((doc_type === 'RETURN' || doc_type === 'EXCHANGE') && items && Array.isArray(items)) {
                 const targetWhName = warehouse_id || 'Main Godown';
                 let targetWh = null;
                 try {
@@ -948,11 +971,12 @@ const purchaseController = {
             supplier_name, supplier_gstin, billing_address, contact_number, warehouse_id,
             purchase_by, payment_status, payment_mode, bank_account_id, paid_amount,
             advance_amount, shipping_charge, round_off, place_of_supply, return_reason,
+            warranty_period, serial_number,
             subtotal, total_discount, total_tax, grand_total, items
         } = req.body;
 
         try {
-            const purchase = await db.prepare('SELECT id FROM business_purchases WHERE id = ? AND user_id = ?').get(id, req.user.id);
+            const purchase = await db.prepare('SELECT id, doc_type, status, warehouse_id, purchase_number FROM business_purchases WHERE id = ? AND user_id = ?').get(id, req.user.id);
             if (!purchase) return sendError(res, 'Purchase record not found', 404);
 
             const now = new Date().toISOString();
@@ -972,6 +996,12 @@ const purchaseController = {
                     finalStatus = 'Pending';
                     finalPaymentStatus = 'pending';
                 }
+            } else if (doc_type === 'EXCHANGE') {
+                finalStatus = status || 'Replacement Pending';
+                finalPaymentStatus = payment_status || 'n/a';
+            } else if (doc_type === 'WARRANTY') {
+                finalStatus = status || 'Claim Submitted';
+                finalPaymentStatus = payment_status || 'n/a';
             } else if (doc_type === 'PO') {
                 const totalPaid = (parseFloat(paid_amount) || 0) + (parseFloat(advance_amount) || 0);
                 const gTotal = parseFloat(grand_total) || 0;
@@ -1019,6 +1049,25 @@ const purchaseController = {
 
             const updated = await db.prepare('SELECT * FROM business_purchases WHERE id = ?').get(id);
             updated.items = await db.prepare('SELECT * FROM business_purchase_items WHERE purchase_id = ?').all(id);
+
+            // If an EXCHANGE transitions to Replacement Received / Completed, replenish replacement stock back into warehouse
+            const wasPendingExchange = purchase.doc_type === 'EXCHANGE' && !['Replacement Received', 'Completed'].includes(purchase.status);
+            const isNowCompletedExchange = (doc_type === 'EXCHANGE' || purchase.doc_type === 'EXCHANGE') && ['Replacement Received', 'Completed'].includes(finalStatus);
+            if (wasPendingExchange && isNowCompletedExchange && Array.isArray(updated.items) && updated.items.length > 0) {
+                try {
+                    await replenishStockFromPurchase({
+                        userId: req.user.id,
+                        branchId: updated.branch_id || null,
+                        warehouseName: updated.warehouse_id || 'Main Godown',
+                        items: updated.items,
+                        purchaseNumber: updated.purchase_number,
+                        purchaseId: id,
+                        docType: 'EXCHANGE'
+                    });
+                } catch (repErr) {
+                    console.warn('[Purchase Controller] Exchange replacement stock replenish warning:', repErr.message);
+                }
+            }
 
             await gstHelper.syncPurchaseToGstr2b(id, req.user.id);
             await logBusinessAudit(req.user.id, 'PURCHASE_UPDATE', `Updated purchase record ID ${id} (${doc_type}) for supplier ${supplier_name} (amount: ₹${grand_total})`, 'INFO');
@@ -1180,7 +1229,7 @@ const purchaseController = {
         const { id } = req.params;
         const { status } = req.body;
         try {
-            const purchase = await db.prepare('SELECT id FROM business_purchases WHERE id = ? AND user_id = ?').get(id, req.user.id);
+            const purchase = await db.prepare('SELECT id, doc_type, status, warehouse_id, purchase_number FROM business_purchases WHERE id = ? AND user_id = ?').get(id, req.user.id);
             if (!purchase) return sendError(res, 'Purchase record not found', 404);
 
             await db.prepare('UPDATE business_purchases SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), id);

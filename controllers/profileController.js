@@ -387,7 +387,7 @@ const getSubscriptionDetails = async (req, res) => {
 // ── POST /subscription/preview-switch ────────────────────────────────────────
 const previewSubscriptionSwitch = async (req, res) => {
   const { computeProratedUpgrade } = require('../utils/subscriptionProration');
-  const { category = 'business', newPlanName, newPlanPrice, billingCycle = 'yearly' } = req.body || {};
+  const { category = 'business', newPlanName, newPlanPrice, addonsSubtotal = 0, billingCycle = 'yearly' } = req.body || {};
   if (!newPlanName) {
     return sendError(res, 'newPlanName is required', 400, 'BAD_REQUEST');
   }
@@ -402,6 +402,7 @@ const previewSubscriptionSwitch = async (req, res) => {
     currentTierName: category === 'business' ? safe.tier : (currentSub?.plan || ''),
     newPlanName,
     newPlanPriceExclGst: newPlanPrice,
+    addonsAnnualExclGst: Number(addonsSubtotal) || 0,
     billingCycle
   });
 

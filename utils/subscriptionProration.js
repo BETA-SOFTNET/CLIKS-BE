@@ -106,10 +106,12 @@ function computeProratedUpgrade({
   currentTierName = '',
   newPlanName = '',
   newPlanPriceExclGst = 0,
+  addonsAnnualExclGst = 0,
   billingCycle = 'yearly',
   now = new Date()
 }) {
   const newPrice = resolvePlanPrice(newPlanName, newPlanPriceExclGst);
+  const addonsPrice = Math.max(0, Number(addonsAnnualExclGst) || 0);
   const oldPlanName = currentSub?.plan || currentTierName || 'Free Plan';
   const oldPrice = resolvePlanPrice(oldPlanName, currentSub?.planBasePrice || currentSub?.basePrice);
 
@@ -130,7 +132,8 @@ function computeProratedUpgrade({
 
   if (!hasValidActiveCycle) {
     if (String(billingCycle || '').toLowerCase() === 'fy_annual') {
-      const fy = computeFinancialYearCycle({ annualPriceExclGst: newPrice, purchaseDate: new Date(nowMs) });
+      const combinedAnnual = round2(newPrice + addonsPrice);
+      const fy = computeFinancialYearCycle({ annualPriceExclGst: combinedAnnual, purchaseDate: new Date(nowMs) });
       return {
         isProratedUpgrade: false,
         isFyAligned: true,

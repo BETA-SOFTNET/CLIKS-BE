@@ -346,8 +346,9 @@ const productController = {
                 }
             }
             if (search) {
-                whereClause += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.barcode LIKE ? OR p.hsn_code LIKE ? OR p.attributes LIKE ?)`;
-                whereParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+                const searchWildcard = `%${String(search).toLowerCase()}%`;
+                whereClause += ` AND (LOWER(COALESCE(p.name, '')) LIKE ? OR LOWER(COALESCE(p.sku, '')) LIKE ? OR LOWER(COALESCE(p.barcode, '')) LIKE ? OR LOWER(COALESCE(p.hsn_code, '')) LIKE ? OR LOWER(COALESCE(p.attributes, '')) LIKE ?)`;
+                whereParams.push(searchWildcard, searchWildcard, searchWildcard, searchWildcard, searchWildcard);
             }
 
             let query = '';
@@ -817,10 +818,10 @@ const productController = {
     searchProducts: async (req, res) => {
         const { q } = req.query;
         try {
-            const wildcard = `%${q || ''}%`;
+            const wildcard = `%${String(q || '').toLowerCase()}%`;
             const products = await db.prepare(`
                 SELECT * FROM business_products
-                WHERE user_id = ? AND (name LIKE ? OR sku LIKE ? OR barcode LIKE ?)
+                WHERE user_id = ? AND (LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(sku, '')) LIKE ? OR LOWER(COALESCE(barcode, '')) LIKE ?)
                 ORDER BY id DESC
                 LIMIT 100
             `).all(req.user.id, wildcard, wildcard, wildcard);

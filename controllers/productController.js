@@ -1900,7 +1900,8 @@ const productController = {
     exportProducts: async (req, res) => {
         try {
             const list = await db.prepare('SELECT * FROM business_products WHERE user_id = ? ORDER BY id ASC').all(req.user.id);
-            return sendSuccess(res, list, 'Products exported successfully');
+            const sanitized = (list || []).map(({ user_id, ...rest }) => rest);
+            return sendSuccess(res, sanitized, 'Products exported successfully');
         } catch (error) {
             return sendError(res, 'Failed to export products', 500);
         }

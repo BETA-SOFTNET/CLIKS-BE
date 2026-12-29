@@ -1695,32 +1695,34 @@ const productController = {
                         ? (typeof item.raw_materials === 'string' ? item.raw_materials : JSON.stringify(item.raw_materials))
                         : null;
                     const attributesVal = (() => {
+                        let arr = [];
                         const raw = item.attributes;
-                        if (raw === undefined || raw === null || raw === '') return '[]';
-                        if (Array.isArray(raw)) return JSON.stringify(raw);
-                        if (typeof raw === 'string') {
+                        if (Array.isArray(raw)) {
+                            arr = [...raw];
+                        } else if (typeof raw === 'string') {
                             const trimmed = raw.trim();
-                            if (!trimmed) return '[]';
                             if (trimmed.startsWith('[')) {
                                 try {
                                     const parsed = JSON.parse(trimmed);
-                                    return JSON.stringify(Array.isArray(parsed) ? parsed : []);
-                                } catch (_) {
-                                    return '[]';
-                                }
+                                    if (Array.isArray(parsed)) arr = parsed;
+                                } catch (_) {}
+                            } else if (trimmed) {
+                                // Allow shorthand like "Size: XL; Color: Black" or "Size=XL | Color=Black"
+                                const parts = trimmed.split(/[;|]/).map(s => s.trim()).filter(Boolean);
+                                arr = parts.map(part => {
+                                    const sepIdx = part.includes(':') ? part.indexOf(':') : part.indexOf('=');
+                                    if (sepIdx === -1) return null;
+                                    const k = part.slice(0, sepIdx).trim();
+                                    const v = part.slice(sepIdx + 1).trim();
+                                    return (k && v) ? { key: k, value: v } : null;
+                                }).filter(Boolean);
                             }
-                            // Allow shorthand like "Size: XL; Color: Black" or "Size=XL | Color=Black"
-                            const parts = trimmed.split(/[;|]/).map(s => s.trim()).filter(Boolean);
-                            const arr = parts.map(part => {
-                                const sepIdx = part.includes(':') ? part.indexOf(':') : part.indexOf('=');
-                                if (sepIdx === -1) return null;
-                                const k = part.slice(0, sepIdx).trim();
-                                const v = part.slice(sepIdx + 1).trim();
-                                return (k && v) ? { key: k, value: v } : null;
-                            }).filter(Boolean);
-                            return JSON.stringify(arr);
                         }
-                        return '[]';
+                        const sizeVal = toStr(item.size, null);
+                        if (sizeVal && !arr.some(a => String(a?.key || '').trim().toLowerCase() === 'size')) {
+                            arr.push({ key: 'Size', value: sizeVal });
+                        }
+                        return JSON.stringify(arr);
                     })();
                     const qty = toNum(item.quantity, 0);
                     const lowStockThreshold = toNum(item.low_stock_threshold, 5);

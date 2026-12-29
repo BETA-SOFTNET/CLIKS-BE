@@ -77,7 +77,8 @@ async function ensureProductColumns() {
         'dealer_price REAL DEFAULT 0', 'mrp REAL DEFAULT 0', 'discount_percentage REAL DEFAULT 0',
         'discount REAL DEFAULT 0', "tax_type TEXT DEFAULT 'inclusive'", "primary_unit TEXT DEFAULT 'pcs'",
         "secondary_unit TEXT DEFAULT 'box'", 'conversion_rate REAL DEFAULT 1', 'rack_location TEXT',
-        'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL'
+        'gst_percentage REAL DEFAULT 18', 'is_weighted INTEGER DEFAULT 0', 'image_url TEXT DEFAULT NULL',
+        "attributes TEXT DEFAULT '[]'"
     ];
     for (const col of extraCols) {
         try { await db.prepare(`ALTER TABLE business_products ADD COLUMN ${col}`).run(); } catch (_) {}
@@ -125,8 +126,8 @@ async function processProductCsvJob(job, filePath, columnMap) {
                             tax_percentage, gst_percentage, tax_type, warehouse_id, warehouse, hsn_code,
                             has_warranty, warranty_period, is_perishable, rack_number, rack_location,
                             shelf_number, bin_number, zone, item_role, group_id, subgroup_id,
-                            is_group_product, is_weighted, raw_materials, image_url, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_group_product, is_weighted, raw_materials, attributes, image_url, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     `);
 
                     for (const row of batchRows) {
@@ -152,6 +153,33 @@ async function processProductCsvJob(job, filePath, columnMap) {
                         const rawHasWarranty = String(item.has_warranty || 'No').trim().toLowerCase();
                         const finalHasWarranty = (rawHasWarranty === 'yes' || rawHasWarranty === 'true' || rawHasWarranty === '1') ? 'Yes' : 'No';
                         const rawMaterialsVal = item.raw_materials ? String(item.raw_materials) : null;
+                        const attributesVal = (() => {
+                            let arr = [];
+                            const raw = item.attributes;
+                            if (typeof raw === 'string') {
+                                const trimmed = raw.trim();
+                                if (trimmed.startsWith('[')) {
+                                    try {
+                                        const parsed = JSON.parse(trimmed);
+                                        if (Array.isArray(parsed)) arr = parsed;
+                                    } catch (_) {}
+                                } else if (trimmed) {
+                                    const parts = trimmed.split(/[;|]/).map(s => s.trim()).filter(Boolean);
+                                    arr = parts.map(part => {
+                                        const sepIdx = part.includes(':') ? part.indexOf(':') : part.indexOf('=');
+                                        if (sepIdx === -1) return null;
+                                        const k = part.slice(0, sepIdx).trim();
+                                        const v = part.slice(sepIdx + 1).trim();
+                                        return (k && v) ? { key: k, value: v } : null;
+                                    }).filter(Boolean);
+                                }
+                            }
+                            const sizeVal = toStr(item.size, null);
+                            if (sizeVal && !arr.some(a => String(a?.key || '').trim().toLowerCase() === 'size')) {
+                                arr.push({ key: 'Size', value: sizeVal });
+                            }
+                            return JSON.stringify(arr);
+                        })();
                         const defaultQtyVal = defaults.stock_mode === 'unlimited' ? 9999999 : 0;
                         const qty = (item.quantity !== undefined && item.quantity !== '') ? toNum(item.quantity, defaultQtyVal) : defaultQtyVal;
                         const defaultSellingPriceVal = defaults.selling_price !== undefined && defaults.selling_price !== '' ? toNum(defaults.selling_price, 0) : 0;
@@ -212,6 +240,7 @@ async function processProductCsvJob(job, filePath, columnMap) {
                             toBoolInt(item.is_group_product),
                             toBoolInt(item.is_weighted),
                             rawMaterialsVal,
+                            attributesVal,
                             toStr(item.image_url, null),
                             toStr(item.created_at, now),
                             now

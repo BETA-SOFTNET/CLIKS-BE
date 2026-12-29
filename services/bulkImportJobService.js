@@ -152,7 +152,7 @@ async function processProductCsvJob(job, filePath, columnMap) {
                         const rawHasWarranty = String(item.has_warranty || 'No').trim().toLowerCase();
                         const finalHasWarranty = (rawHasWarranty === 'yes' || rawHasWarranty === 'true' || rawHasWarranty === '1') ? 'Yes' : 'No';
                         const rawMaterialsVal = item.raw_materials ? String(item.raw_materials) : null;
-                        const defaultQtyVal = defaults.stock_mode === 'unlimited' ? 999999 : 0;
+                        const defaultQtyVal = defaults.stock_mode === 'unlimited' ? 9999999 : 0;
                         const qty = (item.quantity !== undefined && item.quantity !== '') ? toNum(item.quantity, defaultQtyVal) : defaultQtyVal;
                         const defaultSellingPriceVal = defaults.selling_price !== undefined && defaults.selling_price !== '' ? toNum(defaults.selling_price, 0) : 0;
                         const resolvedSellingPrice = (item.selling_price !== undefined && item.selling_price !== '') ? toNum(item.selling_price, defaultSellingPriceVal) : defaultSellingPriceVal;

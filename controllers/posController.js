@@ -476,26 +476,29 @@ const posController = {
                     // 2a. Update business_products (Inventory -> Products)
                     let prodItem = null;
                     if (itemId && item.source === 'products') {
-                        prodItem = await db.prepare('SELECT id, quantity, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
+                        prodItem = await db.prepare('SELECT id, quantity, product_type, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
                     }
                     if (!prodItem && itemId) {
-                        prodItem = await db.prepare('SELECT id, quantity, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
+                        prodItem = await db.prepare('SELECT id, quantity, product_type, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE id = ? AND user_id = ?').get([itemId, userId]);
                     }
                     if (!prodItem && cleanName) {
-                        prodItem = await db.prepare('SELECT id, quantity, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
+                        prodItem = await db.prepare('SELECT id, quantity, product_type, low_stock_threshold, is_group_product, raw_materials FROM business_products WHERE LOWER(name) = ? AND user_id = ?').get([cleanName, userId]);
                     }
 
                     if (prodItem) {
                         const currentQty = parseFloat(prodItem.quantity) || 0;
                         const lowThreshold = parseFloat(prodItem.low_stock_threshold) || 5;
-                        const newQty = Math.max(0, currentQty - sellQty);
-                        const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty <= lowThreshold ? 'Low Stock' : 'In Stock');
+                        const isUnlimitedProd = prodItem.product_type === 'service' || currentQty >= 999000;
+                        if (!isUnlimitedProd) {
+                            const newQty = Math.max(0, currentQty - sellQty);
+                            const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty <= lowThreshold ? 'Low Stock' : 'In Stock');
 
-                        await db.prepare(`
-                            UPDATE business_products 
-                            SET quantity = ?, stock_status = ?, updated_at = ? 
-                            WHERE id = ? AND user_id = ?
-                        `).run([newQty, newStatus, now, prodItem.id, userId]);
+                            await db.prepare(`
+                                UPDATE business_products 
+                                SET quantity = ?, stock_status = ?, updated_at = ? 
+                                WHERE id = ? AND user_id = ?
+                            `).run([newQty, newStatus, now, prodItem.id, userId]);
+                        }
 
                         // Also decrement from branch_stock for effectiveBranchId
                         if (effectiveBranchId) {
@@ -503,14 +506,18 @@ const posController = {
                                 const bsExist = await db.prepare('SELECT id, quantity FROM branch_stock WHERE branch_id = ? AND product_id = ? AND user_id = ?')
                                     .get(effectiveBranchId, prodItem.id, userId);
                                 if (bsExist) {
-                                    const newBranchQty = Math.max(0, (parseFloat(bsExist.quantity) || 0) - sellQty);
-                                    await db.prepare('UPDATE branch_stock SET quantity = ?, updated_at = ? WHERE id = ?')
-                                        .run(newBranchQty, now, bsExist.id);
+                                    const bsCurrent = parseFloat(bsExist.quantity) || 0;
+                                    if (!isUnlimitedProd && bsCurrent < 999000) {
+                                        const newBranchQty = Math.max(0, bsCurrent - sellQty);
+                                        await db.prepare('UPDATE branch_stock SET quantity = ?, updated_at = ? WHERE id = ?')
+                                            .run(newBranchQty, now, bsExist.id);
+                                    }
                                 } else {
+                                    const initBranchQty = isUnlimitedProd ? currentQty : Math.max(0, currentQty - sellQty);
                                     await db.prepare(`
                                         INSERT INTO branch_stock (user_id, branch_id, product_id, quantity, low_stock_threshold, created_at, updated_at)
                                         VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    `).run(userId, effectiveBranchId, prodItem.id, Math.max(0, currentQty - sellQty), lowThreshold, now, now);
+                                    `).run(userId, effectiveBranchId, prodItem.id, initBranchQty, lowThreshold, now, now);
                                 }
                             } catch (bsErr) {
                                 console.warn('[POS Controller] Error updating branch_stock:', bsErr.message);
@@ -532,11 +539,13 @@ const posController = {
 
                     if (invItem) {
                         const currentQty = parseFloat(invItem.quantity) || 0;
-                        const newQty = Math.max(0, currentQty - sellQty);
-                        const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty < 10 ? 'Low Stock' : 'In Stock');
+                        if (currentQty < 999000) {
+                            const newQty = Math.max(0, currentQty - sellQty);
+                            const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty < 10 ? 'Low Stock' : 'In Stock');
 
-                        await db.prepare('UPDATE inventory SET quantity = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-                            .run([newQty, newStatus, now, invItem.id, userId]);
+                            await db.prepare('UPDATE inventory SET quantity = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                .run([newQty, newStatus, now, invItem.id, userId]);
+                        }
                     }
 
                     // 2c. Update stock table (Inventory -> Stock registry)
@@ -553,14 +562,16 @@ const posController = {
 
                     if (stockItem) {
                         const currentQty = parseFloat(stockItem.quantity) || 0;
-                        const newQty = Math.max(0, currentQty - sellQty);
-                        await db.prepare('UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-                            .run([newQty, now, stockItem.id, userId]);
+                        if (currentQty < 999000) {
+                            const newQty = Math.max(0, currentQty - sellQty);
+                            await db.prepare('UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                .run([newQty, now, stockItem.id, userId]);
 
-                        await db.prepare(`
-                            INSERT INTO stock_transactions (stock_id, user_id, type, quantity, date, created_at)
-                            VALUES (?, ?, 'out', ?, ?, ?)
-                        `).run([stockItem.id, userId, sellQty, now, now]);
+                            await db.prepare(`
+                                INSERT INTO stock_transactions (stock_id, user_id, type, quantity, date, created_at)
+                                VALUES (?, ?, 'out', ?, ?, ?)
+                            `).run([stockItem.id, userId, sellQty, now, now]);
+                        }
                     }
 
                     // 2d. Group Product: Deduct raw materials/ingredients stock
@@ -599,12 +610,14 @@ const posController = {
                                         const rawStockUnit = rmProd.unit || rmUnit;
                                         const deductQty = convertUnit(totalRmNeeded, rmUnit, rawStockUnit);
                                         const currentQty = parseFloat(rmProd.quantity) || 0;
-                                        const newQty = Math.max(0, currentQty - deductQty);
-                                        const lowThreshold = parseFloat(rmProd.low_stock_threshold) || 5;
-                                        const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty <= lowThreshold ? 'Low Stock' : 'In Stock');
+                                        if (currentQty < 999000) {
+                                            const newQty = Math.max(0, currentQty - deductQty);
+                                            const lowThreshold = parseFloat(rmProd.low_stock_threshold) || 5;
+                                            const newStatus = newQty <= 0 ? 'Out of Stock' : (newQty <= lowThreshold ? 'Low Stock' : 'In Stock');
 
-                                        await db.prepare('UPDATE business_products SET quantity = ?, stock_status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-                                            .run([newQty, newStatus, now, rmProd.id, userId]);
+                                            await db.prepare('UPDATE business_products SET quantity = ?, stock_status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                                .run([newQty, newStatus, now, rmProd.id, userId]);
+                                        }
 
                                         try {
                                             const rmInv = await db.prepare('SELECT id, quantity, unit FROM inventory WHERE (id = ? OR LOWER(name) = ?) AND user_id = ?').get([rmProd.id, rmProd.name.toLowerCase().trim(), userId]);
@@ -612,10 +625,12 @@ const posController = {
                                                 const invUnit = rmInv.unit || rawStockUnit;
                                                 const invDeduct = convertUnit(totalRmNeeded, rmUnit, invUnit);
                                                 const invCurrent = parseFloat(rmInv.quantity) || 0;
-                                                const invNew = Math.max(0, invCurrent - invDeduct);
-                                                const invStatus = invNew <= 0 ? 'Out of Stock' : (invNew < 10 ? 'Low Stock' : 'In Stock');
-                                                await db.prepare('UPDATE inventory SET quantity = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-                                                    .run([invNew, invStatus, now, rmInv.id, userId]);
+                                                if (invCurrent < 999000) {
+                                                    const invNew = Math.max(0, invCurrent - invDeduct);
+                                                    const invStatus = invNew <= 0 ? 'Out of Stock' : (invNew < 10 ? 'Low Stock' : 'In Stock');
+                                                    await db.prepare('UPDATE inventory SET quantity = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                                        .run([invNew, invStatus, now, rmInv.id, userId]);
+                                                }
                                             }
                                         } catch (e) { }
 
@@ -625,14 +640,16 @@ const posController = {
                                                 const stkUnit = rmStock.unit || rawStockUnit;
                                                 const stkDeduct = convertUnit(totalRmNeeded, rmUnit, stkUnit);
                                                 const stkCurrent = parseFloat(rmStock.quantity) || 0;
-                                                const stkNew = Math.max(0, stkCurrent - stkDeduct);
-                                                await db.prepare('UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-                                                    .run([stkNew, now, rmStock.id, userId]);
+                                                if (stkCurrent < 999000) {
+                                                    const stkNew = Math.max(0, stkCurrent - stkDeduct);
+                                                    await db.prepare('UPDATE stock SET quantity = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                                                        .run([stkNew, now, rmStock.id, userId]);
 
-                                                await db.prepare(`
-                                                    INSERT INTO stock_transactions (stock_id, user_id, type, quantity, date, created_at)
-                                                    VALUES (?, ?, 'out', ?, ?, ?)
-                                                `).run([rmStock.id, userId, stkDeduct, now, now]);
+                                                    await db.prepare(`
+                                                        INSERT INTO stock_transactions (stock_id, user_id, type, quantity, date, created_at)
+                                                        VALUES (?, ?, 'out', ?, ?, ?)
+                                                    `).run([rmStock.id, userId, stkDeduct, now, now]);
+                                                }
                                             }
                                         } catch (e) { }
                                     }

@@ -201,6 +201,9 @@ const ssoLogin = async (req, res) => {
 
   // Query admin-configured trial settings
   const { defaultTrialDays, trialEnabled } = await getTrialConfig();
+  const isPrimaryOwner = (decoded?.is_primary !== false && decoded?.isPrimary !== false)
+    && (bnxProfile?.is_primary !== false && bnxProfile?.isPrimary !== false);
+  const effectiveTrialDays = isPrimaryOwner ? defaultTrialDays : 4;
 
   // Check if user exists
   let user = await db.prepare('SELECT * FROM users WHERE email = ?').get(email);
@@ -212,7 +215,7 @@ const ssoLogin = async (req, res) => {
     const hash = 'sso-managed'; // No local password
 
     const trialPayload = trialEnabled
-      ? buildTrialSubscriptionPayload(defaultTrialDays, {}, now)
+      ? buildTrialSubscriptionPayload(effectiveTrialDays, {}, now)
       : {
           tier: 'Free Plan',
           daysRemaining: 0,
@@ -259,7 +262,7 @@ const ssoLogin = async (req, res) => {
     if (trialEnabled && (!user.tier || (user.tier === 'Free Plan' && !hasUsedTrial(user)))) {
       const now = new Date().toISOString();
       const existingSubs = parseActiveSubscriptions(user.active_subscriptions);
-      const trialPayload = buildTrialSubscriptionPayload(defaultTrialDays, existingSubs, now);
+      const trialPayload = buildTrialSubscriptionPayload(effectiveTrialDays, existingSubs, now);
       try {
         await db.prepare(
           'UPDATE users SET tier = ?, subscription_days_remaining = ?, active_subscriptions = ?, trial_used = 1, trial_started_at = ?, updated_at = ? WHERE id = ?'
@@ -309,6 +312,12 @@ const ssoLogin = async (req, res) => {
     } catch (whErr) {}
   }
 
+  const ssoDaysRemaining = (!isPrimaryOwner && user.tier === 'Trial Plan' && (user.subscription_days_remaining ?? 0) > 4)
+    ? (user.trial_started_at
+        ? Math.max(0, Math.min(4, Math.ceil((new Date(user.trial_started_at).getTime() + 4 * 86400000 - Date.now()) / 86400000)))
+        : 4)
+    : (user.subscription_days_remaining ?? 0);
+
   const safeUser = {
     id: user.id,
     username: user.username,
@@ -327,8 +336,8 @@ const ssoLogin = async (req, res) => {
     account_type: 'business',
     accountType: 'BUSINESS',
     tier: user.tier,
-    subscription_days_remaining: user.subscription_days_remaining ?? 0,
-    days_remaining: user.subscription_days_remaining ?? 0,
+    subscription_days_remaining: ssoDaysRemaining,
+    days_remaining: ssoDaysRemaining,
     active_subscriptions: typeof user.active_subscriptions === 'string'
       ? JSON.parse(user.active_subscriptions)
       : user.active_subscriptions,
@@ -742,6 +751,19 @@ const getMe = async (req, res) => {
   const parsedSubs = parseActiveSubscriptions(user?.active_subscriptions);
   const isPrimaryOwner = req.user?.is_primary !== false && req.user?.isPrimary !== false;
   const personalBundle = resolveEffectivePersonalPlan(parsedSubs, isPrimaryOwner);
+  let effectiveDaysRemaining = user?.subscription_days_remaining ?? 0;
+  if (!isPrimaryOwner && user?.tier === 'Trial Plan' && effectiveDaysRemaining > 4) {
+    if (user?.trial_started_at) {
+      const startMs = new Date(user.trial_started_at).getTime();
+      if (!Number.isNaN(startMs)) {
+        effectiveDaysRemaining = Math.max(0, Math.min(4, Math.ceil((startMs + 4 * 86400000 - Date.now()) / 86400000)));
+      } else {
+        effectiveDaysRemaining = 4;
+      }
+    } else {
+      effectiveDaysRemaining = 4;
+    }
+  }
   const safeData = {
     id: user?.id || req.user.id,
     username: username,
@@ -754,8 +776,8 @@ const getMe = async (req, res) => {
     accountType: req.user.accountType || 'BUSINESS',
     business: true,
     tier: user?.tier || 'Free Plan',
-    subscription_days_remaining: user?.subscription_days_remaining ?? 0,
-    days_remaining: user?.subscription_days_remaining ?? 0,
+    subscription_days_remaining: effectiveDaysRemaining,
+    days_remaining: effectiveDaysRemaining,
     active_subscriptions: parsedSubs,
     effective_personal_plan: personalBundle.effectivePlan,
     bundled_personal_plan: personalBundle.bundledPlan,

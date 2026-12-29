@@ -345,14 +345,16 @@ const startTrial = async (req, res) => {
   }
 
   const nowIso = new Date().toISOString();
-  const trialPayload = buildTrialSubscriptionPayload(defaultTrialDays, existingSubs, nowIso);
+  const isPrimaryOwner = req.user?.is_primary !== false && req.user?.isPrimary !== false;
+  const effectiveTrialDays = isPrimaryOwner ? defaultTrialDays : 4;
+  const trialPayload = buildTrialSubscriptionPayload(effectiveTrialDays, existingSubs, nowIso);
 
   await db.prepare(
     'UPDATE users SET tier = ?, subscription_days_remaining = ?, active_subscriptions = ?, trial_used = 1, trial_started_at = ?, updated_at = ? WHERE id = ?'
   ).run(trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, nowIso, nowIso, user.id);
 
   const updated = await db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
-  return sendSuccess(res, safeUser(updated), `Activated ${defaultTrialDays}-day Trial Period with all features unlocked.`);
+  return sendSuccess(res, safeUser(updated), `Activated ${effectiveTrialDays}-day Trial Period with all features unlocked.`);
 };
 
 // ── GET /subscription/:email ──────────────────────────────────────────────────

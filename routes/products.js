@@ -78,6 +78,7 @@ router.post('/split',                productController.splitProductStock);
 router.get('/splits',                productController.getProductSplits);
 router.get('/:id/split-children',    productController.getSplitChildren);
 router.post('/backfill-barcodes',     productController.backfillBarcodes);
+router.post('/bulk-delete',           productController.bulkDeleteProducts);
 router.post('/',                     productController.createProduct);
 router.get('/',                      productController.getProducts);
 router.get('/:id',                   productController.getProductById);

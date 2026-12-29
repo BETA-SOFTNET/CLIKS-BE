@@ -814,6 +814,98 @@ const productController = {
         }
     },
 
+    // 5b. Bulk Delete Products
+    bulkDeleteProducts: async (req, res) => {
+        const { ids } = req.body || {};
+        const userId = req.user.id;
+
+        if (!Array.isArray(ids) || ids.length === 0) {
+            return sendError(res, 'ids array is required', 400);
+        }
+
+        try {
+            const numericIds = [];
+            const rawTextIds = [];
+
+            for (const rawId of ids) {
+                const idStr = String(rawId || '').trim();
+                if (!idStr) continue;
+                const cleanIdStr = idStr.replace(/^(stk|prod|inv)[_-]/i, '').trim();
+                const numId = (!isNaN(Number(cleanIdStr)) && cleanIdStr !== '') ? Number(cleanIdStr) : null;
+                if (numId !== null) {
+                    numericIds.push(numId);
+                } else {
+                    rawTextIds.push(idStr.toLowerCase());
+                }
+            }
+
+            let deletedCount = 0;
+
+            await db.transaction(async () => {
+                // Chunk IN clauses (safe for SQLite 999 parameter limit & Postgres)
+                const CHUNK_SIZE = 400;
+                for (let i = 0; i < numericIds.length; i += CHUNK_SIZE) {
+                    const chunk = numericIds.slice(i, i + CHUNK_SIZE);
+                    const placeholders = chunk.map(() => '?').join(', ');
+
+                    let matchedProds = [];
+                    try {
+                        matchedProds = await db.prepare(
+                            `SELECT id, name, sku FROM business_products WHERE user_id = ? AND id IN (${placeholders})`
+                        ).all(userId, ...chunk);
+                    } catch (_) {}
+
+                    try {
+                        await db.prepare(
+                            `DELETE FROM branch_stock WHERE user_id = ? AND product_id IN (${placeholders})`
+                        ).run(userId, ...chunk);
+                    } catch (_) {}
+
+                    try {
+                        const delRes = await db.prepare(
+                            `DELETE FROM business_products WHERE user_id = ? AND id IN (${placeholders})`
+                        ).run(userId, ...chunk);
+                        deletedCount += Number(delRes?.changes || 0);
+                    } catch (_) {}
+
+                    try {
+                        await db.prepare(
+                            `DELETE FROM stock WHERE user_id = ? AND id IN (${placeholders})`
+                        ).run(userId, ...chunk);
+                    } catch (_) {}
+
+                    for (const p of matchedProds) {
+                        try {
+                            if (p.sku) {
+                                await db.prepare('DELETE FROM stock WHERE user_id = ? AND LOWER(sku) = ?').run(userId, String(p.sku).toLowerCase());
+                            }
+                            if (p.name) {
+                                await db.prepare('DELETE FROM stock WHERE user_id = ? AND LOWER(name) = ?').run(userId, String(p.name).toLowerCase());
+                            }
+                        } catch (_) {}
+                    }
+                }
+
+                for (const textId of rawTextIds) {
+                    try {
+                        const prod = await db.prepare(
+                            'SELECT id, name, sku FROM business_products WHERE user_id = ? AND (LOWER(sku) = ? OR LOWER(name) = ?)'
+                        ).get(userId, textId, textId);
+                        if (prod) {
+                            const delRes = await db.prepare('DELETE FROM business_products WHERE id = ? AND user_id = ?').run(prod.id, userId);
+                            deletedCount += Number(delRes?.changes || 0);
+                        }
+                    } catch (_) {}
+                }
+            })();
+
+            return sendSuccess(res, { deletedCount, requestedCount: ids.length }, 'Products deleted successfully');
+        } catch (error) {
+            console.error('[Product Controller] Error bulk deleting products:', error);
+            return sendError(res, 'Failed to bulk delete products', 500);
+        }
+    },
+
     // 6. Search Products
     searchProducts: async (req, res) => {
         const { q } = req.query;

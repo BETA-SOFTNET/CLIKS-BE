@@ -52,11 +52,75 @@ const extractIdentityFromClaims = (claims) => {
 
 // ── Zod Schemas ───────────────────────────────────────────────────────────────
 // ── SSO Login Gateway ────────────────────────────────────────────────────────
+const getServerHomeRegion = () => (process.env.APP_REGION || 'IN').trim().toUpperCase();
+
+const getDefaultCountryForRegion = (region) => (region === 'EU' ? 'EU' : 'IN');
+const getDefaultCurrencyForRegion = (region) => (region === 'EU' ? 'EUR' : 'INR');
+
+const parseRegionPeers = () => {
+  const raw = process.env.REGION_PEERS;
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.entries(parsed).reduce((acc, [k, v]) => {
+      if (typeof v === 'string' && v.trim()) {
+        acc[String(k).trim().toUpperCase()] = v.trim().replace(/\/+$/, '');
+      }
+      return acc;
+    }, {});
+  } catch {
+    return {};
+  }
+};
+
+const lookupPeerHomeRegion = async (email) => {
+  const currentRegion = getServerHomeRegion();
+  const peers = parseRegionPeers();
+  const entries = Object.entries(peers).filter(([regionCode]) => regionCode !== currentRegion);
+  if (!entries.length || !email) return null;
+
+  const headers = { Accept: 'application/json' };
+  if (process.env.INTERNAL_REGION_SECRET) {
+    headers['x-region-secret'] = process.env.INTERNAL_REGION_SECRET;
+  }
+
+  for (const [peerRegion, baseUrl] of entries) {
+    try {
+      const url = baseUrl.includes('/api/v1')
+        ? `${baseUrl}/auth/region-lookup?email=${encodeURIComponent(email)}`
+        : `${baseUrl}/api/v1/auth/region-lookup?email=${encodeURIComponent(email)}`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(url, { headers, signal: controller.signal }).catch(() => null);
+      clearTimeout(timeoutId);
+      if (res && res.ok) {
+        const json = await res.json().catch(() => ({}));
+        const data = json?.data || json;
+        if (data?.exists) {
+          return {
+            home_region: (data.home_region || peerRegion).toUpperCase(),
+            home_country: data.home_country || getDefaultCountryForRegion(peerRegion),
+            home_currency: data.home_currency || getDefaultCurrencyForRegion(peerRegion),
+            home_language: data.home_language || 'en'
+          };
+        }
+      }
+    } catch {
+      // Ignore unreachable peer during lookup
+    }
+  }
+  return null;
+};
+
 const ssoLogin = async (req, res) => {
   let bnxToken = req.body?.bnxToken || req.query?.bnxToken || req.query?.token;
   const code = req.body?.code || req.query?.code;
   const clientId = req.body?.clientId || req.body?.client_id || 'cliks-app';
   const appType = req.body?.appType || req.query?.appType || 'BUSINESS';
+  const reqCountry = (req.body?.country || req.query?.country || '').toString().trim().toUpperCase();
+  const reqCurrency = (req.body?.currency || req.query?.currency || '').toString().trim().toUpperCase();
+  const reqLanguage = (req.body?.language || req.query?.language || '').toString().trim().toLowerCase();
 
   // If bnxToken is missing but code is provided, attempt server-side exchange with BNX
   if (!bnxToken && code) {
@@ -209,7 +273,29 @@ const ssoLogin = async (req, res) => {
   let user = await db.prepare('SELECT * FROM users WHERE email = ?').get(email);
 
   if (!user) {
-    // Auto-register user
+    // Check peer regions before creating a duplicate user on this server
+    const peerMatch = await lookupPeerHomeRegion(email);
+    if (peerMatch && peerMatch.home_region && peerMatch.home_region !== getServerHomeRegion()) {
+      return sendSuccess(
+        res,
+        {
+          redirectRegion: peerMatch.home_region,
+          home_region: peerMatch.home_region,
+          home_country: peerMatch.home_country,
+          home_currency: peerMatch.home_currency,
+          home_language: peerMatch.home_language
+        },
+        'Account belongs to another region',
+        200
+      );
+    }
+
+    // Auto-register user with immutable first-login home region & currency
+    const serverRegion = getServerHomeRegion();
+    const homeRegion = serverRegion;
+    const homeCountry = reqCountry || getDefaultCountryForRegion(homeRegion);
+    const homeCurrency = reqCurrency || getDefaultCurrencyForRegion(homeRegion);
+    const homeLanguage = reqLanguage || 'en';
     const now = new Date().toISOString();
     const role = accountType === 'BUSINESS' ? 'business' : 'user';
     const hash = 'sso-managed'; // No local password
@@ -238,8 +324,8 @@ const ssoLogin = async (req, res) => {
 
     try {
       const info = await db.prepare(
-        'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, now, now);
+        'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, home_region, home_country, home_currency, home_language, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, homeRegion, homeCountry, homeCurrency, homeLanguage, now, now);
 
       user = await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
     } catch (dbErr) {
@@ -247,14 +333,27 @@ const ssoLogin = async (req, res) => {
       if (dbErr.message.includes('UNIQUE constraint failed: users.username') || dbErr.message.includes('duplicate key value')) {
         finalUsername = `${username}_${Math.floor(Math.random() * 10000)}`;
         const info = await db.prepare(
-          'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, now, now);
+          'INSERT INTO users (username, email, password_hash, role, tier, subscription_days_remaining, active_subscriptions, trial_used, trial_started_at, home_region, home_country, home_currency, home_language, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(finalUsername, email, hash, role, trialPayload.tier, trialPayload.daysRemaining, trialPayload.activeSubscriptionsJson, trialUsedFlag, trialStart, homeRegion, homeCountry, homeCurrency, homeLanguage, now, now);
         user = await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid || info.id || info[0]?.id);
       } else {
         throw dbErr;
       }
     }
   } else {
+    // Backfill legacy user home_region once if missing (never overwrite existing home_region)
+    if (!user.home_region) {
+      const fallbackRegion = getServerHomeRegion();
+      const fallbackCountry = getDefaultCountryForRegion(fallbackRegion);
+      const fallbackCurrency = getDefaultCurrencyForRegion(fallbackRegion);
+      await db.prepare(
+        'UPDATE users SET home_region = ?, home_country = COALESCE(home_country, ?), home_currency = COALESCE(home_currency, ?), home_language = COALESCE(home_language, ?) WHERE id = ?'
+      ).run(fallbackRegion, fallbackCountry, fallbackCurrency, 'en', user.id);
+      user.home_region = fallbackRegion;
+      user.home_country = user.home_country || fallbackCountry;
+      user.home_currency = user.home_currency || fallbackCurrency;
+      user.home_language = user.home_language || 'en';
+    }
     // Enforce auto-downgrade if an existing trial period has ended
     await enforceTrialExpiration(user);
 
@@ -343,6 +442,10 @@ const ssoLogin = async (req, res) => {
       : user.active_subscriptions,
     trial_used: hasUsedTrial(user),
     receive_purchase_data: user.receive_purchase_data,
+    home_region: user.home_region || getServerHomeRegion(),
+    home_country: user.home_country || getDefaultCountryForRegion(user.home_region || getServerHomeRegion()),
+    home_currency: user.home_currency || getDefaultCurrencyForRegion(user.home_region || getServerHomeRegion()),
+    home_language: user.home_language || 'en',
     created_at: user.created_at
   };
   return sendSuccess(res, { accessToken, refreshToken, user: safeUser }, 'SSO login successful', 200);
@@ -787,10 +890,38 @@ const getMe = async (req, res) => {
     is_finpro_verified: isFinProVerified,
     ca_verification_status: caVer?.status || 'UNVERIFIED',
     is_ca: isFinProVerified ? 1 : 0,
+    home_region: user?.home_region || getServerHomeRegion(),
+    home_country: user?.home_country || getDefaultCountryForRegion(user?.home_region || getServerHomeRegion()),
+    home_currency: user?.home_currency || getDefaultCurrencyForRegion(user?.home_region || getServerHomeRegion()),
+    home_language: user?.home_language || 'en',
     created_at: user?.created_at
   };
 
   return sendSuccess(res, safeData, 'User fetched successfully', 200);
 };
 
-module.exports = { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, getMe };
+// ── GET /auth/region-lookup ──────────────────────────────────────────────────
+const regionLookup = async (req, res) => {
+  const expectedSecret = process.env.INTERNAL_REGION_SECRET;
+  if (expectedSecret && req.headers['x-region-secret'] !== expectedSecret) {
+    throw new AppError('Forbidden', 403, 'FORBIDDEN');
+  }
+  const email = (req.query?.email || '').toString().toLowerCase().trim();
+  if (!email) {
+    return sendSuccess(res, { exists: false }, 'Email is required', 200);
+  }
+  const row = await db.prepare('SELECT home_region, home_country, home_currency, home_language FROM users WHERE email = ?').get(email);
+  if (!row) {
+    return sendSuccess(res, { exists: false }, 'User not found in region', 200);
+  }
+  const region = row.home_region || getServerHomeRegion();
+  return sendSuccess(res, {
+    exists: true,
+    home_region: region,
+    home_country: row.home_country || getDefaultCountryForRegion(region),
+    home_currency: row.home_currency || getDefaultCurrencyForRegion(region),
+    home_language: row.home_language || 'en'
+  }, 'User region resolved', 200);
+};
+
+module.exports = { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, getMe, regionLookup };

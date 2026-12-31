@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { authLimiter, ssoLimiter } = require('../middleware/rateLimiter');
 const asyncHandler = require('../utils/asyncHandler');
-const { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, regionLookup } = require('../controllers/authController');
+const { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, regionLookup, detectRegion } = require('../controllers/authController');
 
 // POST /auth/register — User registration with referral attribution
 router.post('/register', authLimiter, asyncHandler(register));
@@ -16,6 +16,7 @@ router.post('/sso', ssoLimiter, asyncHandler(ssoLogin));
 router.get('/sso-login', ssoLimiter, asyncHandler(ssoLogin));
 router.post('/sso-login', ssoLimiter, asyncHandler(ssoLogin));
 router.get('/region-lookup', ssoLimiter, asyncHandler(regionLookup));
+router.get('/detect-region', ssoLimiter, asyncHandler(detectRegion));
 
 // POST /auth/refresh       — Refresh access token using a refresh token
 router.post('/refresh', ssoLimiter, asyncHandler(refresh));

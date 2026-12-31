@@ -3,6 +3,7 @@ const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const AppError = require('../utils/AppError');
 const TokenService = require('../utils/tokenService');
+const { detectCountryFromRequest } = require('../utils/geoRegion');
 const { ensureReferralsTable } = require('./referralsController');
 const {
   ensureTrialColumns,
@@ -118,8 +119,6 @@ const ssoLogin = async (req, res) => {
   const code = req.body?.code || req.query?.code;
   const clientId = req.body?.clientId || req.body?.client_id || 'cliks-app';
   const appType = req.body?.appType || req.query?.appType || 'BUSINESS';
-  const reqCountry = (req.body?.country || req.query?.country || '').toString().trim().toUpperCase();
-  const reqCurrency = (req.body?.currency || req.query?.currency || '').toString().trim().toUpperCase();
   const reqLanguage = (req.body?.language || req.query?.language || '').toString().trim().toLowerCase();
 
   // If bnxToken is missing but code is provided, attempt server-side exchange with BNX
@@ -290,12 +289,29 @@ const ssoLogin = async (req, res) => {
       );
     }
 
-    // Auto-register user with immutable first-login home region & currency
+    // Enforce server-authoritative GeoIP region for new registrations
     const serverRegion = getServerHomeRegion();
+    const geo = detectCountryFromRequest(req);
+    const peers = parseRegionPeers();
+    if (process.env.APP_REGION && geo.region !== serverRegion && peers[geo.region]) {
+      return sendSuccess(
+        res,
+        {
+          redirectRegion: geo.region,
+          home_country: geo.country,
+          home_currency: geo.currency,
+          home_language: reqLanguage || geo.defaultLang
+        },
+        'GeoIP region mismatch; redirecting to regional server',
+        200
+      );
+    }
+
+    // Auto-register user with immutable first-login home region & currency
     const homeRegion = serverRegion;
-    const homeCountry = reqCountry || getDefaultCountryForRegion(homeRegion);
-    const homeCurrency = reqCurrency || getDefaultCurrencyForRegion(homeRegion);
-    const homeLanguage = reqLanguage || 'en';
+    const homeCountry = geo.country || getDefaultCountryForRegion(homeRegion);
+    const homeCurrency = geo.currency || getDefaultCurrencyForRegion(homeRegion);
+    const homeLanguage = reqLanguage || geo.defaultLang || 'en';
     const now = new Date().toISOString();
     const role = accountType === 'BUSINESS' ? 'business' : 'user';
     const hash = 'sso-managed'; // No local password
@@ -924,4 +940,10 @@ const regionLookup = async (req, res) => {
   }, 'User region resolved', 200);
 };
 
-module.exports = { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, getMe, regionLookup };
+// ── GET /auth/detect-region ──────────────────────────────────────────────────
+const detectRegion = async (req, res) => {
+  const geo = detectCountryFromRequest(req);
+  return sendSuccess(res, geo, 'Region detected from request headers/IP', 200);
+};
+
+module.exports = { ssoLogin, register, login, refresh, logout, logoutAll, heartbeat, getMe, regionLookup, detectRegion };

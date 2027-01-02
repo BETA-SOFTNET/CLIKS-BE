@@ -3,6 +3,7 @@ const path = require('path');
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const { isS3Configured, uploadBufferToS3, getS3StorageUsageForUser } = require('../utils/s3Storage');
+const { calculateUserDatabaseUsage } = require('../utils/storageUsageHelper');
 const {
     STORAGE_QUOTA_BYTES,
     STORAGE_ROOT,
@@ -173,6 +174,16 @@ const calculateStorageUsage = async (userId, userEmail) => {
         }
     }
 
+    const mediaBytes = usedBytes;
+    const dbUsage = userId
+        ? await calculateUserDatabaseUsage(userId)
+        : { totalBytes: 0, totalRecords: 0, moduleBytes: {} };
+
+    for (const [modKey, modBytes] of Object.entries(dbUsage.moduleBytes || {})) {
+        moduleBytesMap[modKey] = (moduleBytesMap[modKey] || 0) + (modBytes || 0);
+    }
+    usedBytes += dbUsage.totalBytes || 0;
+
     const freeBytes = Math.max(0, totalCapacityBytes - usedBytes);
     const usedPercent = usedBytes > 0 ? parseFloat(((usedBytes / totalCapacityBytes) * 100).toFixed(2)) : 0;
     const usedFormatted = formatBytes(usedBytes);
@@ -212,6 +223,12 @@ const calculateStorageUsage = async (userId, userEmail) => {
         usedPercent,
         freeBytes,
         freeFormatted,
+        mediaBytes,
+        mediaFormatted: formatBytes(mediaBytes),
+        databaseBytes: dbUsage.totalBytes || 0,
+        databaseFormatted: formatBytes(dbUsage.totalBytes || 0),
+        databaseRecords: dbUsage.totalRecords || 0,
+        databaseBreakdown: dbUsage.moduleBytes || {},
         s3Enabled,
         moduleBreakdown,
         fileCount: userFiles.length,

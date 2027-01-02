@@ -60,7 +60,9 @@ const allowedOrigins = [
   'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io/',
   'https://07b0lcf6hdobzm2tucd31oh8.151.185.41.212.sslip.io',
   'https://test.cliksbusiness.com',
-  'https://test.cliksbusiness.com/'
+  'https://test.cliksbusiness.com/',
+  'https://cliks.in',
+  'https://www.cliks.in'
 ];
 
 const corsOptions = {
@@ -199,6 +201,13 @@ app.get(['/cicd-check', '/api/cicd-check'], (req, res) =>
 app.use(['/api/v1/auth', '/auth'], require('./routes/auth'));
 app.use(['/api/v1/admin/auth', '/admin/auth'], require('./routes/adminAuth'));
 app.get(['/api/users/me', '/api/v1/users/me', '/users/me'], auth, require('./controllers/authController').getMe);
+app.get('/api/v1/region-config', (req, res) => {
+  const { detectCountryFromRequest } = require('./utils/geoRegion');
+  const { getRegionRules } = require('./config/regionRules');
+  const geo = detectCountryFromRequest(req);
+  const rules = getRegionRules(req.query?.country || geo.country || geo.region);
+  return res.json({ success: true, data: { detected: geo, rules } });
+});
 
 
 // ── Public Feed (selective auth inside route file) ────────────────────────────

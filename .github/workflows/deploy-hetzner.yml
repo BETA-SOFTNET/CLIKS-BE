@@ -1,0 +1,29 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Coolify deployment
+        env:
+          COOLIFY_URL: ${{ secrets.CLIKS_BE_HETZNER_BE_URL }}
+          COOLIFY_TOKEN: ${{ secrets.CLIKS_BE_HETZNER_BE_TOKEN }}
+          COOLIFY_UUID: ${{ secrets.CLIKS_BE_HETZNER_BE_UUID }}
+        run: |
+          curl --fail-with-body --silent --show-error --max-time 60 \
+            --request POST \
+            --header "Authorization: Bearer $COOLIFY_TOKEN" \
+            "${COOLIFY_URL%/}/api/v1/deploy?uuid=$COOLIFY_UUID&force=false"

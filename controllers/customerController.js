@@ -1007,6 +1007,57 @@ const customerController = {
             console.error('[Customer Controller] Error importing customers:', error);
             return sendError(res, error.message || 'Failed to import customers', 500);
         }
+    },
+
+    // GET /api/v1/customers/:id/gdpr-export
+    gdprExportCustomer: async (req, res) => {
+        try {
+            const ownerId = req.user.owner_id || req.user.id;
+            const customerId = req.params.id;
+            const customer = await db.prepare('SELECT * FROM customers WHERE id = ? AND user_id = ?').get(customerId, ownerId);
+            if (!customer) {
+                return sendError(res, 'Customer not found', 404);
+            }
+            const invoices = await db.prepare(
+                'SELECT id, invoice_number, date, total_amount, tax_amount, status FROM invoices WHERE user_id = ? AND (customer_id = ? OR client_name = ?)'
+            ).all(ownerId, customer.id, customer.name);
+
+            return sendSuccess(res, {
+                exported_at: new Date().toISOString(),
+                regulation: 'GDPR Art. 15 / Art. 20',
+                customer,
+                invoices: invoices || []
+            }, 'Customer GDPR data exported successfully');
+        } catch (error) {
+            console.error('[Customer Controller] GDPR Export Error:', error);
+            return sendError(res, 'Failed to export customer GDPR data', 500);
+        }
+    },
+
+    // POST /api/v1/customers/:id/gdpr-erase
+    gdprEraseCustomer: async (req, res) => {
+        try {
+            const ownerId = req.user.owner_id || req.user.id;
+            const customerId = req.params.id;
+            const customer = await db.prepare('SELECT id, name FROM customers WHERE id = ? AND user_id = ?').get(customerId, ownerId);
+            if (!customer) {
+                return sendError(res, 'Customer not found', 404);
+            }
+            const anonName = `GDPR Erased Customer #${customer.id}`;
+            const now = new Date().toISOString();
+            await db.prepare(
+                `UPDATE customers
+                 SET name = ?, email = NULL, phone = NULL, gstin = NULL, pan = NULL,
+                     billing_address = NULL, shipping_address = NULL, city = NULL, state = NULL,
+                     pincode = NULL, notes = 'Anonymized under GDPR Art. 17', updated_at = ?
+                 WHERE id = ? AND user_id = ?`
+            ).run(anonName, now, customer.id, ownerId);
+
+            return sendSuccess(res, { id: customer.id, anonymized_name: anonName, erased_at: now }, 'Customer personal data anonymized under GDPR Art. 17');
+        } catch (error) {
+            console.error('[Customer Controller] GDPR Erase Error:', error);
+            return sendError(res, 'Failed to anonymize customer data', 500);
+        }
     }
 };
 

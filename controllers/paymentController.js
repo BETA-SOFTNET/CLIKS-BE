@@ -822,6 +822,105 @@ const paymentController = {
             console.error('[Payment Controller] Backend Cashfree Error:', error);
             return sendError(res, 'Gateway communication failed internally', 500);
         }
+    },
+
+    // POST /api/v1/payments/create-stripe-session (EU / Global Checkout)
+    createStripeCheckoutSession: async (req, res) => {
+        try {
+            const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+            if (!stripeKey) {
+                return sendError(res, 'Stripe payment gateway is not configured on this server yet (STRIPE_SECRET_KEY missing).', 503);
+            }
+            const {
+                amount,
+                currency = 'eur',
+                planName = 'CLIKS Business Subscription',
+                successUrl,
+                cancelUrl,
+                customerEmail
+            } = req.body || {};
+
+            const numericAmount = Number(amount);
+            if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+                return sendError(res, 'Valid positive amount is required for Stripe checkout.', 400);
+            }
+
+            const cleanCurrency = String(currency || 'eur').trim().toLowerCase();
+            const unitAmount = Math.round(numericAmount * 100);
+            const origin = req.headers.origin || 'https://cliksbusiness.com';
+            const params = new URLSearchParams();
+            params.append('mode', 'payment');
+            params.append('payment_method_types[0]', 'card');
+            if (cleanCurrency === 'eur') {
+                params.append('payment_method_types[1]', 'sepa_debit');
+            }
+            params.append('line_items[0][price_data][currency]', cleanCurrency);
+            params.append('line_items[0][price_data][unit_amount]', String(unitAmount));
+            params.append('line_items[0][price_data][product_data][name]', String(planName));
+            params.append('line_items[0][quantity]', '1');
+            params.append('success_url', successUrl || `${origin}/subscription/success?provider=stripe&session_id={CHECKOUT_SESSION_ID}`);
+            params.append('cancel_url', cancelUrl || `${origin}/subscription?cancelled=true`);
+            if (customerEmail || req.user?.email) {
+                params.append('customer_email', String(customerEmail || req.user.email));
+            }
+            params.append('metadata[user_id]', String(req.user?.id || ''));
+            params.append('metadata[app_region]', String(process.env.APP_REGION || 'EU'));
+
+            const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${stripeKey}`,
+                    'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                body: params.toString()
+            });
+            const stripeData = await stripeRes.json();
+            if (!stripeRes.ok) {
+                return sendError(res, stripeData?.error?.message || 'Stripe checkout initialization failed', stripeRes.status);
+            }
+
+            return sendSuccess(res, {
+                provider: 'stripe',
+                sessionId: stripeData.id,
+                checkoutUrl: stripeData.url,
+                currency: cleanCurrency.toUpperCase()
+            }, 'Stripe checkout session created');
+        } catch (error) {
+            console.error('[Payment Controller] Stripe Checkout Error:', error);
+            return sendError(res, 'Stripe gateway communication failed', 500);
+        }
+    },
+
+    // GET /api/v1/payments/verify-stripe-session?session_id=...
+    verifyStripeSession: async (req, res) => {
+        try {
+            const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+            if (!stripeKey) {
+                return sendError(res, 'Stripe is not configured on this server.', 503);
+            }
+            const sessionId = String(req.query?.session_id || '').trim();
+            if (!sessionId) {
+                return sendError(res, 'session_id is required', 400);
+            }
+            const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+                headers: { Authorization: `Bearer ${stripeKey}` }
+            });
+            const stripeData = await stripeRes.json();
+            if (!stripeRes.ok) {
+                return sendError(res, stripeData?.error?.message || 'Failed to verify Stripe session', stripeRes.status);
+            }
+            return sendSuccess(res, {
+                provider: 'stripe',
+                sessionId: stripeData.id,
+                paymentStatus: stripeData.payment_status,
+                status: stripeData.status,
+                amountTotal: (stripeData.amount_total || 0) / 100,
+                currency: String(stripeData.currency || 'eur').toUpperCase()
+            }, 'Stripe session verified');
+        } catch (error) {
+            console.error('[Payment Controller] Stripe Verify Error:', error);
+            return sendError(res, 'Failed to verify Stripe session', 500);
+        }
     }
 };
 

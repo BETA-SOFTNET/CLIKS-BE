@@ -10,6 +10,8 @@ router.get('/export', authenticateToken, customerController.exportCustomers);
 router.post('/import', authenticateToken, customerController.importCustomers);
 router.post('/b2b-respond', authenticateToken, customerController.respondB2BConnection);
 router.get('/:id/ledger', authenticateToken, customerCrmController.getLedger);
+router.get('/:id/gdpr-export', authenticateToken, customerController.gdprExportCustomer);
+router.post('/:id/gdpr-erase', authenticateToken, customerController.gdprEraseCustomer);
 router.get('/:id', authenticateToken, customerController.getCustomerById);
 router.post('/', authenticateToken, customerController.createCustomer);
 router.put('/:id', authenticateToken, customerController.updateCustomer);

@@ -1,5 +1,7 @@
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
+const { uploadImageValueToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 // ── GET / — Get user settings ─────────────────────────────────────────────────
 const getSettings = async (req, res) => {
@@ -88,6 +90,40 @@ const updateSettings = async (req, res) => {
     try { existing = JSON.parse(user.settings); } catch { existing = {}; }
   }
   const merged = { ...existing, ...incoming };
+  if (typeof merged.logoUrl === 'string' && merged.logoUrl.startsWith('data:image/')) {
+    const rawLogo = merged.logoUrl;
+    try {
+      merged.logoUrl = await uploadImageValueToS3(rawLogo, { userId: req.user.id, folder: 'branding' });
+      await recordUserStorageFile({
+        userId: req.user.id,
+        userEmail: req.user.email,
+        fileName: 'business-logo.png',
+        fileType: 'png',
+        fileSize: getByteLengthFromData(rawLogo),
+        storagePath: merged.logoUrl,
+        moduleName: 'branding'
+      });
+    } catch (s3Err) {
+      console.warn('[Settings] S3 logo upload warning:', s3Err.message);
+    }
+  }
+  if (typeof merged.signatureUrl === 'string' && merged.signatureUrl.startsWith('data:image/')) {
+    const rawSignature = merged.signatureUrl;
+    try {
+      merged.signatureUrl = await uploadImageValueToS3(rawSignature, { userId: req.user.id, folder: 'branding' });
+      await recordUserStorageFile({
+        userId: req.user.id,
+        userEmail: req.user.email,
+        fileName: 'business-signature.png',
+        fileType: 'png',
+        fileSize: getByteLengthFromData(rawSignature),
+        storagePath: merged.signatureUrl,
+        moduleName: 'branding'
+      });
+    } catch (s3Err) {
+      console.warn('[Settings] S3 signature upload warning:', s3Err.message);
+    }
+  }
 
   // Sync loyalty & POS keys to business_loyalty_settings table in database
   if (incoming.loyaltyEnabled !== undefined || incoming.loyalty !== undefined || incoming.loyaltyRsPer1Point !== undefined || incoming.loyaltyPointsPer1Rs !== undefined || incoming.loyaltyMaxClaimPercent !== undefined || incoming.print_show_loyalty !== undefined || incoming.printShowLoyalty !== undefined || incoming.print_show_credit !== undefined || incoming.printShowCredit !== undefined || incoming.print_show_gst !== undefined || incoming.receipt_printer_size !== undefined || incoming.pos_kiosk_pin !== undefined || incoming.posKioskPin !== undefined || incoming.pos_kiosk_enabled !== undefined || incoming.pos_allow_credit !== undefined) {

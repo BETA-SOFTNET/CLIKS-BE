@@ -2,6 +2,8 @@ const path = require('path');
 const fs = require('fs');
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
+const { isS3Configured, uploadBufferToS3, uploadBase64FileToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 const BNX_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@bnxmail\.com$/i;
 
@@ -743,7 +745,7 @@ const uploadAttachment = async (req, res) => {
         maxFileSize: 25 * 1024 * 1024
       });
 
-      return form.parse(req, (err, fields, files) => {
+      return form.parse(req, async (err, fields, files) => {
         if (err) {
           console.error('Multipart upload error:', err);
           return sendError(res, 'File upload failed: ' + err.message, 500);
@@ -758,6 +760,33 @@ const uploadAttachment = async (req, res) => {
 
         const origName = uploadedFile.originalFilename || uploadedFile.newFilename || 'attachment';
         const safeFilename = Date.now() + '_' + path.basename(origName).replace(/[^a-zA-Z0-9.-]/g, '_');
+
+        if (isS3Configured()) {
+          try {
+            const buf = fs.readFileSync(uploadedFile.filepath);
+            const ext = path.extname(safeFilename).replace('.', '') || 'bin';
+            const s3Url = await uploadBufferToS3({
+              buffer: buf,
+              contentType: uploadedFile.mimetype || 'application/octet-stream',
+              keyPrefix: `split-expenses/${req.user?.id || 'common'}`,
+              ext
+            });
+            try { fs.unlinkSync(uploadedFile.filepath); } catch (_) {}
+            await recordUserStorageFile({
+              userId: req.user?.id,
+              userEmail: req.user?.email,
+              fileName: origName,
+              fileType: ext,
+              fileSize: uploadedFile.size || buf.length,
+              storagePath: s3Url,
+              moduleName: 'split-expenses'
+            });
+            return sendSuccess(res, { filename: safeFilename, url: s3Url }, 'File uploaded successfully');
+          } catch (s3Err) {
+            console.warn('[SplitExpense] S3 multipart upload fallback to disk:', s3Err.message);
+          }
+        }
+
         const targetPath = path.join(uploadDir, safeFilename);
 
         try {
@@ -766,6 +795,21 @@ const uploadAttachment = async (req, res) => {
           fs.copyFileSync(uploadedFile.filepath, targetPath);
           try { fs.unlinkSync(uploadedFile.filepath); } catch (_) {}
         }
+
+        const ext = path.extname(safeFilename).replace('.', '') || 'bin';
+        let fileSize = uploadedFile.size || 0;
+        if (!fileSize) {
+          try { fileSize = fs.statSync(targetPath).size; } catch (_) {}
+        }
+        await recordUserStorageFile({
+          userId: req.user?.id,
+          userEmail: req.user?.email,
+          fileName: origName,
+          fileType: ext,
+          fileSize,
+          storagePath: `/uploads/${safeFilename}`,
+          moduleName: 'split-expenses'
+        });
 
         return sendSuccess(res, { filename: safeFilename, url: `/uploads/${safeFilename}` }, 'File uploaded successfully');
       });
@@ -777,9 +821,44 @@ const uploadAttachment = async (req, res) => {
     }
 
     const safeFilename = Date.now() + '_' + path.basename(name).replace(/[^a-zA-Z0-9.-]/g, '_');
+    if (isS3Configured()) {
+      try {
+        const s3Url = await uploadBase64FileToS3({
+          fileData: content,
+          fileName: safeFilename,
+          userId: req.user?.id || 'common',
+          folder: 'split-expenses'
+        });
+        if (s3Url) {
+          await recordUserStorageFile({
+            userId: req.user?.id,
+            userEmail: req.user?.email,
+            fileName: name,
+            fileType: path.extname(safeFilename).replace('.', '') || 'bin',
+            fileSize: getByteLengthFromData(content),
+            storagePath: s3Url,
+            moduleName: 'split-expenses'
+          });
+          return sendSuccess(res, { filename: safeFilename, url: s3Url }, 'File uploaded successfully');
+        }
+      } catch (s3Err) {
+        console.warn('[SplitExpense] S3 base64 upload fallback to disk:', s3Err.message);
+      }
+    }
+
     const filePath = path.join(uploadDir, safeFilename);
     const fileBuffer = Buffer.from(content, 'base64');
     fs.writeFileSync(filePath, fileBuffer);
+
+    await recordUserStorageFile({
+      userId: req.user?.id,
+      userEmail: req.user?.email,
+      fileName: name,
+      fileType: path.extname(safeFilename).replace('.', '') || 'bin',
+      fileSize: fileBuffer.length,
+      storagePath: `/uploads/${safeFilename}`,
+      moduleName: 'split-expenses'
+    });
 
     return sendSuccess(res, { filename: safeFilename, url: `/uploads/${safeFilename}` }, 'File uploaded successfully');
   } catch (error) {

@@ -4,6 +4,8 @@ const { getEffectiveBranchId, getBranchSqlCondition } = require('../utils/branch
 const { autoSyncAllUserPurchaseBills } = require('../utils/purchaseExpenseSync');
 const fs = require('fs');
 const path = require('path');
+const { isS3Configured, uploadBase64FileToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 function normalizePaymentMode(mode) {
     if (!mode) return 'Cash in Hand';
@@ -371,19 +373,34 @@ const expensesController = {
 
             if (req.body.file_data && req.body.file_name) {
                 try {
-                    const base64Data = req.body.file_data.replace(/^data:.*?;base64,/, '');
                     const ext = path.extname(req.body.file_name) || '.bin';
-                    const safeFilename = `${Date.now()}_${path.basename(req.body.file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
-                    const uploadDir = path.join(__dirname, '../uploads');
-                    if (!fs.existsSync(uploadDir)) {
-                        fs.mkdirSync(uploadDir, { recursive: true });
+                    const s3Url = isS3Configured()
+                        ? await uploadBase64FileToS3({ fileData: req.body.file_data, fileName: req.body.file_name, userId: req.user?.id || 'common', folder: 'expenses' }).catch(() => null)
+                        : null;
+                    if (s3Url) {
+                        proofPath = s3Url;
+                    } else {
+                        const base64Data = req.body.file_data.replace(/^data:.*?;base64,/, '');
+                        const safeFilename = `${Date.now()}_${path.basename(req.body.file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+                        const uploadDir = path.join(__dirname, '../uploads');
+                        if (!fs.existsSync(uploadDir)) {
+                            fs.mkdirSync(uploadDir, { recursive: true });
+                        }
+                        const filePath = path.join(uploadDir, safeFilename);
+                        fs.writeFileSync(filePath, base64Data, 'base64');
+                        proofPath = `/uploads/${safeFilename}`;
                     }
-                    const filePath = path.join(uploadDir, safeFilename);
-                    fs.writeFileSync(filePath, base64Data, 'base64');
-                    
-                    proofPath = `/uploads/${safeFilename}`;
                     proofName = req.body.file_name;
                     proofType = ext.replace('.', '').toUpperCase();
+                    await recordUserStorageFile({
+                        userId: req.user?.id,
+                        userEmail: req.user?.email,
+                        fileName: proofName,
+                        fileType: proofType,
+                        fileSize: getByteLengthFromData(req.body.file_data),
+                        storagePath: proofPath,
+                        moduleName: 'expenses'
+                    });
                 } catch (err) {
                     console.error('[Expense Bill Upload] File upload error:', err);
                 }
@@ -637,21 +654,35 @@ const expensesController = {
                 for (const file of req.body.files) {
                     if (file.file_data && file.file_name) {
                         try {
-                            const base64Data = file.file_data.replace(/^data:.*?;base64,/, '');
                             const ext = path.extname(file.file_name) || '.bin';
-                            const safeFilename = `${Date.now()}_${Math.floor(Math.random() * 1000)}_${path.basename(file.file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
-                            const uploadDir = path.join(__dirname, '../uploads');
-                            if (!fs.existsSync(uploadDir)) {
-                                fs.mkdirSync(uploadDir, { recursive: true });
+                            let resolvedPath = isS3Configured()
+                                ? await uploadBase64FileToS3({ fileData: file.file_data, fileName: file.file_name, userId: req.user?.id || 'common', folder: 'expenses' }).catch(() => null)
+                                : null;
+                            if (!resolvedPath) {
+                                const base64Data = file.file_data.replace(/^data:.*?;base64,/, '');
+                                const safeFilename = `${Date.now()}_${Math.floor(Math.random() * 1000)}_${path.basename(file.file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+                                const uploadDir = path.join(__dirname, '../uploads');
+                                if (!fs.existsSync(uploadDir)) {
+                                    fs.mkdirSync(uploadDir, { recursive: true });
+                                }
+                                const filePath = path.join(uploadDir, safeFilename);
+                                fs.writeFileSync(filePath, base64Data, 'base64');
+                                resolvedPath = `/uploads/${safeFilename}`;
                             }
-                            const filePath = path.join(uploadDir, safeFilename);
-                            fs.writeFileSync(filePath, base64Data, 'base64');
-                            
                             uploadedFiles.push({
-                                path: `/uploads/${safeFilename}`,
+                                path: resolvedPath,
                                 name: file.file_name,
                                 type: ext.replace('.', '').toUpperCase(),
                                 timestamp: now
+                            });
+                            await recordUserStorageFile({
+                                userId: req.user?.id,
+                                userEmail: req.user?.email,
+                                fileName: file.file_name,
+                                fileType: ext.replace('.', '').toUpperCase(),
+                                fileSize: getByteLengthFromData(file.file_data),
+                                storagePath: resolvedPath,
+                                moduleName: 'expenses'
                             });
                         } catch (err) {
                             console.error('[Expense Reimburse] Multi-file upload error:', err);
@@ -668,21 +699,35 @@ const expensesController = {
             } else if (file_data && file_name) {
                 // Backward compatibility for single file
                 try {
-                    const base64Data = file_data.replace(/^data:.*?;base64,/, '');
                     const ext = path.extname(file_name) || '.bin';
-                    const safeFilename = `${Date.now()}_${path.basename(file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
-                    const uploadDir = path.join(__dirname, '../uploads');
-                    if (!fs.existsSync(uploadDir)) {
-                        fs.mkdirSync(uploadDir, { recursive: true });
+                    let resolvedPath = isS3Configured()
+                        ? await uploadBase64FileToS3({ fileData: file_data, fileName: file_name, userId: req.user?.id || 'common', folder: 'expenses' }).catch(() => null)
+                        : null;
+                    if (!resolvedPath) {
+                        const base64Data = file_data.replace(/^data:.*?;base64,/, '');
+                        const safeFilename = `${Date.now()}_${path.basename(file_name).replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+                        const uploadDir = path.join(__dirname, '../uploads');
+                        if (!fs.existsSync(uploadDir)) {
+                            fs.mkdirSync(uploadDir, { recursive: true });
+                        }
+                        const filePath = path.join(uploadDir, safeFilename);
+                        fs.writeFileSync(filePath, base64Data, 'base64');
+                        resolvedPath = `/uploads/${safeFilename}`;
                     }
-                    const filePath = path.join(uploadDir, safeFilename);
-                    fs.writeFileSync(filePath, base64Data, 'base64');
-                    
                     uploadedFiles.push({
-                        path: `/uploads/${safeFilename}`,
+                        path: resolvedPath,
                         name: file_name,
                         type: ext.replace('.', '').toUpperCase(),
                         timestamp: now
+                    });
+                    await recordUserStorageFile({
+                        userId: req.user?.id,
+                        userEmail: req.user?.email,
+                        fileName: file_name,
+                        fileType: ext.replace('.', '').toUpperCase(),
+                        fileSize: getByteLengthFromData(file_data),
+                        storagePath: resolvedPath,
+                        moduleName: 'expenses'
                     });
                 } catch (err) {
                     console.error('[Expense Reimburse] File upload error:', err);

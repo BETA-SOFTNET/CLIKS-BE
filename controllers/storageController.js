@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
+const { isS3Configured, uploadBufferToS3, getS3StorageUsageForUser } = require('../utils/s3Storage');
 const {
     STORAGE_QUOTA_BYTES,
     STORAGE_ROOT,
@@ -138,12 +139,31 @@ const calculateStorageUsage = async (userId, userEmail) => {
     };
 
     let usedBytes = 0;
+    const seenPaths = new Set();
     userFiles.forEach(file => {
         const sz = parseInt(file.file_size, 10) || 0;
         usedBytes += sz;
+        if (file.storage_path) seenPaths.add(String(file.storage_path));
         const m = normalizeModule(file.module);
         moduleBytesMap[m] = (moduleBytesMap[m] || 0) + sz;
     });
+
+    // Merge live S3 bucket usage for this user (avoiding double-counting files already in DB)
+    let s3Enabled = false;
+    if (isS3Configured() && userId) {
+        const s3Stats = await getS3StorageUsageForUser(userId);
+        s3Enabled = Boolean(s3Stats?.enabled);
+        for (const s3File of s3Stats?.files || []) {
+            if (s3File.storage_path && seenPaths.has(String(s3File.storage_path))) {
+                continue;
+            }
+            const sz = parseInt(s3File.file_size, 10) || 0;
+            usedBytes += sz;
+            const m = normalizeModule(s3File.module);
+            moduleBytesMap[m] = (moduleBytesMap[m] || 0) + sz;
+            userFiles.push(s3File);
+        }
+    }
 
     // Check disk usage for actual files
     if (cleanEmail) {
@@ -192,6 +212,7 @@ const calculateStorageUsage = async (userId, userEmail) => {
         usedPercent,
         freeBytes,
         freeFormatted,
+        s3Enabled,
         moduleBreakdown,
         fileCount: userFiles.length,
         files: userFiles
@@ -202,11 +223,48 @@ const storageController = {
     /**
      * GET /api/v1/storage or /api/v1/storage/usage
      * Return user's 1.00 GB quota status and module breakdown.
+     * Supports standard JWT (req.user), external BNX/B2Auth Bearer token, or x-storage-secret + ?email=.
      */
     getStorageUsage: async (req, res) => {
         try {
-            const rawEmail = req.query?.userEmail || req.user?.email;
-            const usage = await calculateStorageUsage(req.user?.id, rawEmail);
+            let resolvedUserId = req.user?.id || null;
+            let rawEmail = req.query?.userEmail || req.query?.email || req.user?.email || null;
+
+            const expectedSecret = process.env.INTERNAL_STORAGE_SECRET;
+            if (!resolvedUserId && expectedSecret && req.headers['x-storage-secret'] === expectedSecret && rawEmail) {
+                const u = await db.prepare('SELECT id, email FROM users WHERE LOWER(email) = LOWER(?)').get(String(rawEmail).trim());
+                if (u) {
+                    resolvedUserId = u.id;
+                    rawEmail = u.email;
+                }
+            }
+
+            if (!resolvedUserId && req.headers.authorization?.startsWith('Bearer ')) {
+                const token = req.headers.authorization.slice(7).trim();
+                try {
+                    const controller = new AbortController();
+                    const tid = setTimeout(() => controller.abort(), 5000);
+                    const bnxRes = await fetch('https://api.bnxmail.com/api/users/me', {
+                        headers: { Authorization: `Bearer ${token}` },
+                        signal: controller.signal
+                    }).catch(() => null);
+                    clearTimeout(tid);
+                    if (bnxRes && bnxRes.ok) {
+                        const bnxData = await bnxRes.json().catch(() => ({}));
+                        const profile = bnxData?.data || bnxData;
+                        const bnxEmail = profile?.email;
+                        if (bnxEmail) {
+                            rawEmail = bnxEmail;
+                            const u = await db.prepare('SELECT id, email FROM users WHERE LOWER(email) = LOWER(?)').get(String(bnxEmail).trim());
+                            if (u) resolvedUserId = u.id;
+                        }
+                    }
+                } catch {
+                    // Ignore external token lookup error
+                }
+            }
+
+            const usage = await calculateStorageUsage(resolvedUserId, rawEmail);
             return sendSuccess(res, usage, 'Storage usage retrieved successfully');
         } catch (error) {
             console.error('[StorageController getStorageUsage Error]', error);
@@ -313,17 +371,34 @@ const storageController = {
             if (fileData) {
                 const timestamp = Date.now();
                 safeFilename = `${timestamp}_${safeFilename}`;
-                const diskPath = path.join(targetDir, safeFilename);
                 const buffer = Buffer.from(fileData.replace(/^data:.*?;base64,/, ''), 'base64');
-                fs.writeFileSync(diskPath, buffer);
                 computedSize = buffer.length;
-                finalStoragePath = `/cdn/${cleanEmail}/${moduleName}/${safeFilename}`;
+                if (isS3Configured()) {
+                    try {
+                        const ext = path.extname(safeFilename).replace('.', '') || 'bin';
+                        const s3Url = await uploadBufferToS3({
+                            buffer,
+                            contentType: fileType || 'application/octet-stream',
+                            keyPrefix: `storage/${userId}/${moduleName}`,
+                            ext
+                        });
+                        finalStoragePath = s3Url;
+                    } catch (s3Err) {
+                        console.warn('[StorageController] S3 upload fallback to disk:', s3Err.message);
+                    }
+                }
+                if (!finalStoragePath || !/^https?:\/\//i.test(finalStoragePath)) {
+                    const diskPath = path.join(targetDir, safeFilename);
+                    fs.writeFileSync(diskPath, buffer);
+                    finalStoragePath = `/cdn/${cleanEmail}/${moduleName}/${safeFilename}`;
+                }
             }
 
             await recordStorageFileHelper(userId, safeFilename, fileType, computedSize, finalStoragePath || `/cdn/${cleanEmail}/${moduleName}/${safeFilename}`, moduleName, cleanEmail);
             const usage = await calculateStorageUsage(userId, cleanEmail);
 
             const relativePath = `${cleanEmail}/${moduleName}/${safeFilename}`;
+            const isExternalS3 = /^https?:\/\//i.test(finalStoragePath || '');
             return res.status(201).json({
                 success: true,
                 message: 'File uploaded and storage updated successfully',
@@ -334,9 +409,9 @@ const storageController = {
                     fileSizeFormatted: formatBytes(computedSize),
                     module: moduleName,
                     userEmail: cleanEmail,
-                    cdnUrl: `${CDN_BASE_URL}/${relativePath}`,
-                    directUrl: `/cdn/${relativePath}`,
-                    streamUrl: `/api/v1/storage/file/${encodeURIComponent(cleanEmail)}/${moduleName}/${encodeURIComponent(safeFilename)}`,
+                    cdnUrl: isExternalS3 ? finalStoragePath : `${CDN_BASE_URL}/${relativePath}`,
+                    directUrl: isExternalS3 ? finalStoragePath : `/cdn/${relativePath}`,
+                    streamUrl: isExternalS3 ? finalStoragePath : `/api/v1/storage/file/${encodeURIComponent(cleanEmail)}/${moduleName}/${encodeURIComponent(safeFilename)}`,
                     storageUsage: usage
                 }
             });

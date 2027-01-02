@@ -1,6 +1,8 @@
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
 const { paginate } = require('../utils/pagination');
+const { isS3Configured, uploadBase64FileToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 // Middleware: Verify person ownership
 const verifyPerson = async (req, res, next) => {
@@ -41,14 +43,37 @@ const createRecord = async (req, res) => {
   // Handle Base64 file upload if provided
   if (file_data && file_name) {
     try {
-      const base64Data = file_data.replace(/^data:.*?;base64,/, '');
-      const ext = path.extname(file_name) || '.bin';
-      const fileName = `${randomUUID()}${ext}`;
-      const uploadPath = path.join(__dirname, '../uploads', fileName);
-      
-      fs.writeFileSync(uploadPath, base64Data, 'base64');
-      attachment_url = `/uploads/${fileName}`;
-      file_type = ext.replace('.', '').toUpperCase();
+      const s3Url = isS3Configured()
+        ? await uploadBase64FileToS3({ fileData: file_data, fileName: file_name, userId: req.user.id, folder: 'people-records' }).catch(() => null)
+        : null;
+      if (s3Url) {
+        attachment_url = s3Url;
+        file_type = (String(file_name).split('.').pop() || 'BIN').toUpperCase();
+      } else {
+        const fs = require('fs');
+        const path = require('path');
+        const { randomUUID } = require('crypto');
+        const base64Data = file_data.replace(/^data:.*?;base64,/, '');
+        const ext = path.extname(file_name) || '.bin';
+        const fileName = `${randomUUID()}${ext}`;
+        const uploadDir = path.join(__dirname, '../uploads');
+        if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+        const uploadPath = path.join(uploadDir, fileName);
+        fs.writeFileSync(uploadPath, base64Data, 'base64');
+        attachment_url = `/uploads/${fileName}`;
+        file_type = ext.replace('.', '').toUpperCase();
+      }
+      if (attachment_url) {
+        await recordUserStorageFile({
+          userId: req.user.id,
+          userEmail: req.user.email,
+          fileName: file_name,
+          fileType: file_type || 'BIN',
+          fileSize: getByteLengthFromData(file_data),
+          storagePath: attachment_url,
+          moduleName: 'people-records'
+        });
+      }
     } catch (err) {
       console.error('File upload error:', err);
     }

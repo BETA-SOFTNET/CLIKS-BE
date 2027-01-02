@@ -4,6 +4,7 @@ const { STANDARD_UNITS } = require('../utils/unitConversion');
 const { getEffectiveBranchId } = require('../utils/branchHelper');
 const { generateEan13FromId, generateUniqueEan13Barcode, backfillMissingBarcodes } = require('../utils/barcodeGenerator');
 const { uploadImageValueToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 let productQueryColsEnsured = false;
 const ensureProductQueryColumns = async () => {
@@ -237,6 +238,17 @@ const productController = {
                 if (rawImgVal) {
                     let imgVal = rawImgVal;
                     try { imgVal = await uploadImageValueToS3(rawImgVal, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 image upload warning:', s3Err.message); }
+                    if (imgVal && (String(rawImgVal).startsWith('data:') || imgVal !== rawImgVal)) {
+                        await recordUserStorageFile({
+                            userId: req.user.id,
+                            userEmail: req.user.email,
+                            fileName: `${(req.body.name || 'product').toString().slice(0, 40)}.png`,
+                            fileType: 'png',
+                            fileSize: getByteLengthFromData(rawImgVal),
+                            storagePath: imgVal,
+                            moduleName: 'products'
+                        });
+                    }
                     try { await db.prepare("ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL").run(); } catch (_) {}
                     try { await db.prepare('UPDATE business_products SET image_url = ? WHERE id = ?').run(imgVal, result.lastInsertRowid); } catch (_) {}
                 }
@@ -740,6 +752,17 @@ const productController = {
                 let imgVal = rawImgVal;
                 if (rawImgVal) {
                     try { imgVal = await uploadImageValueToS3(rawImgVal, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 image update warning:', s3Err.message); }
+                    if (imgVal && (String(rawImgVal).startsWith('data:') || imgVal !== rawImgVal)) {
+                        await recordUserStorageFile({
+                            userId: req.user.id,
+                            userEmail: req.user.email,
+                            fileName: `${(body.name || existing?.name || 'product').toString().slice(0, 40)}.png`,
+                            fileType: 'png',
+                            fileSize: getByteLengthFromData(rawImgVal),
+                            storagePath: imgVal,
+                            moduleName: 'products'
+                        });
+                    }
                 }
                 try {
                     await db.prepare("ALTER TABLE business_products ADD COLUMN image_url TEXT DEFAULT NULL").run();

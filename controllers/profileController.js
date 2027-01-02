@@ -4,6 +4,8 @@ const { randomUUID } = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('../db/connection');
 const { sendSuccess, sendError } = require('../utils/response');
+const { isS3Configured, uploadBase64FileToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 const {
   ensureTrialColumns,
   parseActiveSubscriptions,
@@ -226,13 +228,32 @@ const updateProfile = async (req, res) => {
   let avatar_url = null;
   if (avatar_data && avatar_name && table === 'users') {
     try {
-      const base64Data = avatar_data.replace(/^data:.*?;base64,/, '');
-      const ext = path.extname(avatar_name) || '.png';
-      const fileName = `avatar-${randomUUID()}${ext}`;
-      const uploadPath = path.join(__dirname, '../uploads', fileName);
-      
-      fs.writeFileSync(uploadPath, base64Data, 'base64');
-      avatar_url = `/uploads/${fileName}`;
+      const s3Url = isS3Configured()
+        ? await uploadBase64FileToS3({ fileData: avatar_data, fileName: avatar_name, userId: req.user.id, folder: 'avatars' }).catch(() => null)
+        : null;
+      if (s3Url) {
+        avatar_url = s3Url;
+      } else {
+        const base64Data = avatar_data.replace(/^data:.*?;base64,/, '');
+        const ext = path.extname(avatar_name) || '.png';
+        const fileName = `avatar-${randomUUID()}${ext}`;
+        const uploadDir = path.join(__dirname, '../uploads');
+        if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+        const uploadPath = path.join(uploadDir, fileName);
+        fs.writeFileSync(uploadPath, base64Data, 'base64');
+        avatar_url = `/uploads/${fileName}`;
+      }
+      if (avatar_url) {
+        await recordUserStorageFile({
+          userId: req.user.id,
+          userEmail: req.user.email,
+          fileName: avatar_name,
+          fileType: path.extname(avatar_name).replace('.', '') || 'png',
+          fileSize: getByteLengthFromData(avatar_data),
+          storagePath: avatar_url,
+          moduleName: 'profile'
+        });
+      }
     } catch (err) {
       console.error('Avatar upload error:', err);
     }

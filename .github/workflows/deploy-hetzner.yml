@@ -1,4 +1,4 @@
-name: Deploy backend
+name: Deploy backend (Hetzner EU)
 
 on:
   push:
@@ -6,14 +6,13 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-production
+  group: deploy-hetzner-production
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

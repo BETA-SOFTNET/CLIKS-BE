@@ -1,4 +1,6 @@
 const db = require('../db/connection');
+const { uploadImageValueToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 const ensureInventoryTable = async () => {
     try {
@@ -101,7 +103,22 @@ exports.updateInventoryItem = async (req, res) => {
         const status = body.status !== undefined ? body.status : (quantity <= 0 ? 'Out of Stock' : (quantity < 10 ? 'Low Stock' : 'In Stock'));
         const hsn_code = body.hsn_code !== undefined ? body.hsn_code : (body.hsnCode !== undefined ? body.hsnCode : item.hsn_code);
         const barcode = body.barcode !== undefined ? body.barcode : item.barcode;
-        const image_url = body.image_url !== undefined ? body.image_url : (body.imageUrl !== undefined ? body.imageUrl : (body.image !== undefined ? body.image : item.image_url));
+        const rawImageVal = body.image_url !== undefined ? body.image_url : (body.imageUrl !== undefined ? body.imageUrl : (body.image !== undefined ? body.image : item.image_url));
+        let image_url = rawImageVal;
+        if (rawImageVal) {
+            try { image_url = await uploadImageValueToS3(rawImageVal, { userId, folder: 'products' }); } catch (s3Err) { console.warn('[Inventory Controller] S3 image warning:', s3Err.message); }
+            if (image_url && (String(rawImageVal).startsWith('data:') || image_url !== rawImageVal)) {
+                await recordUserStorageFile({
+                    userId,
+                    userEmail: req.user?.email,
+                    fileName: `${(name || 'inventory-item').toString().slice(0, 40)}.png`,
+                    fileType: 'png',
+                    fileSize: getByteLengthFromData(rawImageVal),
+                    storagePath: image_url,
+                    moduleName: 'products'
+                });
+            }
+        }
 
         try {
             await db.prepare(

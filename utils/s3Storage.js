@@ -4,13 +4,10 @@ const { S3Client, PutObjectCommand, ListObjectsV2Command } = require('@aws-sdk/c
 let cachedClient = null;
 
 function isS3Configured() {
-    return (
-        process.env.NODE_ENV === 'production' &&
-        Boolean(
-            process.env.AWS_S3_BUCKET &&
-            process.env.AWS_ACCESS_KEY_ID &&
-            process.env.AWS_SECRET_ACCESS_KEY
-        )
+    return Boolean(
+        process.env.AWS_S3_BUCKET &&
+        process.env.AWS_ACCESS_KEY_ID &&
+        process.env.AWS_SECRET_ACCESS_KEY
     );
 }
 
@@ -156,6 +153,8 @@ const S3_MODULE_FOLDERS = [
     { prefix: 'expenses', label: 'Expenses' },
     { prefix: 'split-expenses', label: 'Split & Collect' },
     { prefix: 'people-records', label: 'People' },
+    { prefix: 'ca-docs', label: 'Audit & Tax (FIN-PRO)' },
+    { prefix: 'meetups', label: 'Meetups' },
     { prefix: 'storage', label: 'Storage' },
     { prefix: 'uploads', label: 'Uploads' }
 ];

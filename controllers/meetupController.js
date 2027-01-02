@@ -1,5 +1,7 @@
 const db = require('../db/connection');
 const jwt = require('jsonwebtoken');
+const { uploadImageValueToS3 } = require('../utils/s3Storage');
+const { recordUserStorageFile, getByteLengthFromData } = require('../utils/storageUsageHelper');
 
 exports.getMeetups = async (req, res) => {
     try {
@@ -42,6 +44,21 @@ exports.createMeetup = async (req, res) => {
     try {
         const userId = req.user?.id || 1; // Fallback to 1 if not authenticated
         const seatsLimit = parseInt(max_seats) || 100;
+        let resolvedImageUrl = image_url || '';
+        if (resolvedImageUrl) {
+            try { resolvedImageUrl = await uploadImageValueToS3(resolvedImageUrl, { userId, folder: 'meetups' }); } catch (s3Err) { console.warn('[Meetup Controller] S3 image warning:', s3Err.message); }
+            if (resolvedImageUrl && (String(image_url).startsWith('data:') || resolvedImageUrl !== image_url)) {
+                await recordUserStorageFile({
+                    userId,
+                    userEmail: req.user?.email,
+                    fileName: `${(title || 'meetup').toString().slice(0, 40)}.png`,
+                    fileType: 'png',
+                    fileSize: getByteLengthFromData(image_url),
+                    storagePath: resolvedImageUrl,
+                    moduleName: 'meetups'
+                });
+            }
+        }
 
         const result = await db.prepare(
             `INSERT INTO meetups (user_id, title, type, date, time, location, price, description, category, image_url, icon, gradient, attendees, max_seats, created_at)
@@ -56,7 +73,7 @@ exports.createMeetup = async (req, res) => {
             price || 'Free',
             description || '',
             category || 'General',
-            image_url || '',
+            resolvedImageUrl,
             icon || 'Users',
             gradient || 'linear-gradient(135deg, #1B6B3A 0%, #22C55E 100%)',
             1, // Initial attendee (the host)

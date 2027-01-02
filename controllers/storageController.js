@@ -291,9 +291,30 @@ const storageController = {
                 const relativePath = req.file.relativePath || `${userEmail}/${moduleName}/${filename}`;
                 const fileType = req.file.mimetype || 'application/octet-stream';
 
-                const cdnUrl = `${CDN_BASE_URL}/${relativePath}`;
-                const directUrl = `/cdn/${relativePath}`;
-                const streamUrl = `/api/v1/storage/file/${encodeURIComponent(userEmail)}/${moduleName}/${encodeURIComponent(filename)}`;
+                let finalStoragePath = `/cdn/${relativePath}`;
+                if (isS3Configured() && req.file.path && fs.existsSync(req.file.path)) {
+                    try {
+                        const buf = fs.readFileSync(req.file.path);
+                        const ext = path.extname(filename).replace('.', '') || 'bin';
+                        const s3Url = await uploadBufferToS3({
+                            buffer: buf,
+                            contentType: fileType,
+                            keyPrefix: `storage/${userId || 'common'}/${moduleName}`,
+                            ext
+                        });
+                        if (s3Url) {
+                            finalStoragePath = s3Url;
+                            try { fs.unlinkSync(req.file.path); } catch (_) {}
+                        }
+                    } catch (s3Err) {
+                        console.warn('[StorageController] Multipart S3 upload fallback to disk:', s3Err.message);
+                    }
+                }
+
+                const isExternalS3 = /^https?:\/\//i.test(finalStoragePath);
+                const cdnUrl = isExternalS3 ? finalStoragePath : `${CDN_BASE_URL}/${relativePath}`;
+                const directUrl = isExternalS3 ? finalStoragePath : `/cdn/${relativePath}`;
+                const streamUrl = isExternalS3 ? finalStoragePath : `/api/v1/storage/file/${encodeURIComponent(userEmail)}/${moduleName}/${encodeURIComponent(filename)}`;
 
                 let finalUserId = userId || 0;
                 if (!finalUserId && userEmail) {

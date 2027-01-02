@@ -954,6 +954,17 @@ const productController = {
             let resolvedImageUrl = image_url;
             if (image_url) {
                 try { resolvedImageUrl = await uploadImageValueToS3(image_url, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 gallery upload warning:', s3Err.message); }
+                if (resolvedImageUrl && (String(image_url).startsWith('data:') || resolvedImageUrl !== image_url)) {
+                    await recordUserStorageFile({
+                        userId: req.user.id,
+                        userEmail: req.user.email,
+                        fileName: `product-gallery-${id}.png`,
+                        fileType: 'png',
+                        fileSize: getByteLengthFromData(image_url),
+                        storagePath: resolvedImageUrl,
+                        moduleName: 'products'
+                    });
+                }
             }
             const result = await db.prepare(`
                 INSERT INTO product_images (product_id, user_id, image_url, created_at)
@@ -1251,13 +1262,28 @@ const productController = {
             }
 
             const now = new Date().toISOString();
+            let resolvedCategoryImg = image_url || null;
+            if (resolvedCategoryImg) {
+                try { resolvedCategoryImg = await uploadImageValueToS3(resolvedCategoryImg, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 category upload warning:', s3Err.message); }
+                if (resolvedCategoryImg && (String(image_url).startsWith('data:') || resolvedCategoryImg !== image_url)) {
+                    await recordUserStorageFile({
+                        userId: req.user.id,
+                        userEmail: req.user.email,
+                        fileName: `${trimmedName.slice(0, 40)}.png`,
+                        fileType: 'png',
+                        fileSize: getByteLengthFromData(image_url),
+                        storagePath: resolvedCategoryImg,
+                        moduleName: 'products'
+                    });
+                }
+            }
             const attrTemplatesJson = attribute_templates !== undefined
                 ? (typeof attribute_templates === 'string' ? attribute_templates : JSON.stringify(Array.isArray(attribute_templates) ? attribute_templates : []))
                 : '[]';
             const result = await db.prepare(`
                 INSERT INTO product_categories (user_id, category_name, parent_id, description, image_url, icon, attribute_templates, is_active, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-            `).run(req.user.id, trimmedName, parentVal, description || null, image_url || null, icon || null, attrTemplatesJson, now);
+            `).run(req.user.id, trimmedName, parentVal, description || null, resolvedCategoryImg, icon || null, attrTemplatesJson, now);
 
             const newCategoryId = result.lastInsertRowid;
 
@@ -1408,7 +1434,21 @@ const productController = {
             const parentVal = parent_id !== undefined ? (parent_id ? Number(parent_id) : null) : existing.parent_id;
             const activeVal = is_active !== undefined ? (is_active ? 1 : 0) : (existing.is_active !== undefined ? existing.is_active : 1);
             const descVal = description !== undefined ? description : existing.description;
-            const imgVal = image_url !== undefined ? image_url : existing.image_url;
+            let imgVal = image_url !== undefined ? image_url : existing.image_url;
+            if (image_url) {
+                try { imgVal = await uploadImageValueToS3(image_url, { userId: req.user.id, folder: 'products' }); } catch (s3Err) { console.warn('[Product Controller] S3 category update warning:', s3Err.message); }
+                if (imgVal && (String(image_url).startsWith('data:') || imgVal !== image_url)) {
+                    await recordUserStorageFile({
+                        userId: req.user.id,
+                        userEmail: req.user.email,
+                        fileName: `${trimmedName.slice(0, 40)}.png`,
+                        fileType: 'png',
+                        fileSize: getByteLengthFromData(image_url),
+                        storagePath: imgVal,
+                        moduleName: 'products'
+                    });
+                }
+            }
             const iconVal = icon !== undefined ? icon : existing.icon;
             const attrTemplatesJson = attribute_templates !== undefined
                 ? (typeof attribute_templates === 'string' ? attribute_templates : JSON.stringify(Array.isArray(attribute_templates) ? attribute_templates : []))

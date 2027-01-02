@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const storageController = require('./storageController');
+const { isS3Configured, uploadBase64FileToS3, uploadBufferToS3 } = require('../utils/s3Storage');
 
 const ENCRYPTION_KEY = crypto.createHash('sha256').update(process.env.GST_ENCRYPTION_KEY || 'cliks_gst_secret_key').digest();
 const IV_LENGTH = 16;
@@ -118,6 +119,57 @@ function persistCaUploadFile(fileName, fileDataUrl, fallbackMeta = []) {
         fs.writeFileSync(targetPath, pdfBuf);
     }
     return safeName;
+}
+
+async function persistCaUploadFileToStorage(fileName, fileDataUrl, fallbackMeta = [], userId = 'common') {
+    const safeName = path.basename(fileName || `document_${Date.now()}.pdf`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const ext = path.extname(safeName).replace('.', '') || 'pdf';
+
+    if (fileDataUrl && typeof fileDataUrl === 'string') {
+        const commaIdx = fileDataUrl.indexOf(',');
+        const base64Str = commaIdx !== -1 ? fileDataUrl.slice(commaIdx + 1) : fileDataUrl;
+        const buf = Buffer.from(base64Str, 'base64');
+        if (isS3Configured()) {
+            try {
+                const s3Url = await uploadBase64FileToS3({
+                    fileData: fileDataUrl,
+                    fileName: safeName,
+                    userId,
+                    folder: 'ca-docs'
+                });
+                if (s3Url) {
+                    return { fileName: safeName, filePath: s3Url, fileSize: buf.length };
+                }
+            } catch (s3Err) {
+                console.warn('[CA Controller] S3 upload fallback to disk:', s3Err.message);
+            }
+        }
+        const diskName = persistCaUploadFile(safeName, fileDataUrl, fallbackMeta);
+        return { fileName: diskName, filePath: `/uploads/${diskName}`, fileSize: buf.length };
+    }
+
+    const diskName = persistCaUploadFile(safeName, null, fallbackMeta);
+    const targetPath = path.join(__dirname, '..', 'uploads', diskName);
+    let fileSize = 350000;
+    try {
+        if (fs.existsSync(targetPath)) {
+            const buf = fs.readFileSync(targetPath);
+            fileSize = buf.length;
+            if (isS3Configured()) {
+                const s3Url = await uploadBufferToS3({
+                    buffer: buf,
+                    contentType: 'application/pdf',
+                    keyPrefix: `ca-docs/${String(userId).replace(/[^a-zA-Z0-9_-]/g, '') || 'common'}`,
+                    ext
+                }).catch(() => null);
+                if (s3Url) {
+                    try { fs.unlinkSync(targetPath); } catch (_) {}
+                    return { fileName: diskName, filePath: s3Url, fileSize };
+                }
+            }
+        }
+    } catch (_) {}
+    return { fileName: diskName, filePath: `/uploads/${diskName}`, fileSize };
 }
 
 async function getTeamAccessForUser(db, user) {
@@ -1352,11 +1404,12 @@ const caController = {
 
             const docTypeNormalized = (requestRecord.doc_type || 'doc').toLowerCase().replace(/\s+/g, '_');
             const rawName = fileName || `uploaded_${docTypeNormalized}_${Date.now().toString().slice(-4)}.pdf`;
-            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+            const uploadedCaFile = await persistCaUploadFileToStorage(rawName, fileDataUrl, [
                 `Request: ${requestRecord.title || ''}`,
                 `Client: ${requestRecord.client_name || requestRecord.client_email || ''}`,
                 `Uploaded By: ${req.user.username || email || 'User'}`
-            ]);
+            ], req.user.id);
+            const attachedFile = uploadedCaFile.fileName;
             const docId = `request_${id}`;
             const now = new Date().toISOString();
 
@@ -1373,9 +1426,9 @@ const caController = {
             await db.prepare(`
                 INSERT INTO ca_document_versions (document_id, version_number, file_name, file_path, uploaded_by, uploaded_at)
                 VALUES (?, ?, ?, ?, ?, ?)
-            `).run(docId, nextVersion, attachedFile, `/uploads/${attachedFile}`, req.user.id, now);
+            `).run(docId, nextVersion, attachedFile, uploadedCaFile.filePath, req.user.id, now);
 
-            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', 350000, `/uploads/${attachedFile}`, 'Audit & Tax (FIN-PRO)');
+            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', uploadedCaFile.fileSize, uploadedCaFile.filePath, 'Audit & Tax (FIN-PRO)');
 
             // Reset review status if it was previously corrected
             await db.prepare("DELETE FROM ca_document_reviews WHERE document_id = ?").run(docId);
@@ -1642,11 +1695,12 @@ const caController = {
         try {
             const existingTask = await db.prepare("SELECT * FROM ca_tasks WHERE id = ?").get(id);
             const rawName = fileName || `uploaded_task_doc_${Date.now().toString().slice(-4)}.pdf`;
-            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+            const uploadedCaFile = await persistCaUploadFileToStorage(rawName, fileDataUrl, [
                 `Task: ${existingTask?.title || ''}`,
                 `Client: ${existingTask?.client_name || existingTask?.client_email || ''}`,
                 `Uploaded By: ${req.user.username || req.user.email || 'User'}`
-            ]);
+            ], req.user.id);
+            const attachedFile = uploadedCaFile.fileName;
             const docId = `task_${id}`;
             const now = new Date().toISOString();
 
@@ -1666,9 +1720,9 @@ const caController = {
             await db.prepare(`
                 INSERT INTO ca_document_versions (document_id, version_number, file_name, file_path, uploaded_by, uploaded_at, phase)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(docId, nextVersion, attachedFile, `/uploads/${attachedFile}`, req.user.id, now, phase || null);
+            `).run(docId, nextVersion, attachedFile, uploadedCaFile.filePath, req.user.id, now, phase || null);
 
-            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', 350000, `/uploads/${attachedFile}`, 'Audit & Tax (FIN-PRO)');
+            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', uploadedCaFile.fileSize, uploadedCaFile.filePath, 'Audit & Tax (FIN-PRO)');
 
             // Reset review status if it was previously corrected
             await db.prepare("DELETE FROM ca_document_reviews WHERE document_id = ?").run(docId);
@@ -1718,10 +1772,11 @@ const caController = {
             // Use provided filename if available, otherwise generate one
             const { fileName, fileDataUrl } = req.body;
             const rawName = fileName || `uploaded_phase_doc_${Date.now().toString().slice(-4)}.pdf`;
-            const attachedFile = persistCaUploadFile(rawName, fileDataUrl, [
+            const uploadedCaFile = await persistCaUploadFileToStorage(rawName, fileDataUrl, [
                 `Phase: ${phase}`,
                 `Client: ${client.name || client.email || ''}`
-            ]);
+            ], req.user.id);
+            const attachedFile = uploadedCaFile.fileName;
             const docId = `task_${task.id}`;
             const now = new Date().toISOString();
 
@@ -1737,9 +1792,9 @@ const caController = {
             await db.prepare(`
                 INSERT INTO ca_document_versions (document_id, version_number, file_name, file_path, uploaded_by, uploaded_at, phase)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(docId, nextVersion, attachedFile, `/uploads/${attachedFile}`, req.user.id, now, phase);
+            `).run(docId, nextVersion, attachedFile, uploadedCaFile.filePath, req.user.id, now, phase);
 
-            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', 350000, `/uploads/${attachedFile}`, 'Audit & Tax (FIN-PRO)');
+            await storageController.recordStorageFileHelper(req.user.id, attachedFile, 'application/pdf', uploadedCaFile.fileSize, uploadedCaFile.filePath, 'Audit & Tax (FIN-PRO)');
 
             return sendSuccess(res, { taskId: task.id, attachedFile, version: nextVersion, phase }, 'Phase document uploaded successfully');
         } catch (error) {
